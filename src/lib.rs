@@ -30,9 +30,12 @@
 pub mod basis;
 pub mod cell;
 pub mod cmatrix;
+#[cfg(test)]
+mod condition_table;
 pub mod constants;
 pub mod dandc;
 pub mod data_tables;
+mod descent;
 pub mod dfpt;
 pub mod dipole;
 pub mod dispersion;
@@ -96,8 +99,8 @@ pub use gradient::{
 };
 pub use hessian::{
     analytic_hessian, analytic_hessian_with, numerical_hessian, vibrational_analysis,
-    vibrational_analysis_projected, vibrational_modes_from, vibrational_modes_projected,
-    HessianRequest, HessianResult, OrbitalResponse, VibrationalModes,
+    vibrational_analysis_projected, vibrational_modes_from, vibrational_modes_in_field,
+    vibrational_modes_projected, HessianRequest, HessianResult, OrbitalResponse, VibrationalModes,
 };
 pub use hessian_pbc::{analytic_hessian_periodic, force_constants, ForceConstants, PhononModes};
 pub use ir::{dipole_derivatives, ir_spectrum, ir_spectrum_projected, IrSpectrum};

@@ -39,27 +39,25 @@
 //! coefficients are in the **cell gauge** and
 //!
 //! ```text
-//! S_mn(k, k+b) = Σ_μ c*_{μm}(k) e^{−i b·τ_μ} c_{μn}(k+b)
+//! S_mn(k, k+b) = Σ_μν c*_{μm}(k) [e^{−i b·r}]_{μν} c_{νn}(k+b)
 //! ```
 //!
-//! with `τ_μ` the position of the atom carrying orbital `μ`. NDDO assumes an orthonormal AO basis
-//! and puts each orbital at its atom, which is the same approximation
-//! [`crate::dipole::dipole_operator`] makes when it writes `R_A` on the diagonal of atom `A`'s
-//! block. Using anything else here would make the Berry phase and the dipole disagree about where
-//! an orbital sits.
-//!
-//! What it drops is the intra-atomic `s`–`p` hybridization moment that the dipole operator does
-//! carry, and for PM7 also the `p`–`d` one. That is a real difference between the two routes; it
-//! is measured rather than argued away.
+//! with `r` the position operator of this crate, the one [`crate::dipole::dipole_operator`] builds:
+//! the position of its atom on the diagonal, plus the `s`–`p` and `p`–`d` hybrid moments inside each
+//! atom. It is block diagonal in atoms, so its exponential is `e^{−i b·τ_A}` times the exponential
+//! of a small symmetric matrix, taken exactly (`StepOperator`). To first order in `b` that is the
+//! same operator a field couples to in the linear response, so the two routes differentiate the same
+//! dipole. Through v0.2.4 the hybrid moments were left out here, which is invisible in H₂ and a
+//! tenth of the Born charge of a hydrogen in water.
 //!
 //! # Closing the string, and why it needs no extra factor
 //!
 //! In the cell gauge `H(k) = Σ_T e^{ik·T} H(T)` is **exactly periodic** in `k`: `G·T` is a
 //! multiple of `2π` for every lattice translation, so `H(k + G) = H(k)` term by term and the
 //! coefficients at `k_0 + G` are the coefficients at `k_0`. The last link is therefore an ordinary
-//! link that happens to reuse the `k_0` vectors, with the same `e^{−ib·τ_μ}` as every other, and
-//! the `e^{−iG·τ_μ}` that closes the loop appears on its own — `J` links each carrying `b = G/J`
-//! multiply to exactly that.
+//! link that happens to reuse the `k_0` vectors, with the same step operator as every other,
+//! and the `e^{−iG·τ_μ}` that closes the loop appears on its own — `J` links each carrying
+//! `b = G/J` multiply to exactly that.
 //!
 //! Worth stating because the *atomic* gauge, `H(k) = Σ_T e^{ik·(T + τ_ν − τ_μ)} H(T)`, is not
 //! periodic in `k`, and there the closing link does need an explicit `e^{−iG·τ_μ}` on top. Adding
@@ -93,8 +91,9 @@ pub struct BerryPolarization {
     pub ionic: Vec3,
     /// Their sum. Defined **modulo** [`Self::quantum`].
     pub total: Vec3,
-    /// The Berry phase along each lattice direction, in units of `2π`. The raw, branch-dependent
-    /// number, reported because everything else here is derived from it.
+    /// The Berry phase along each lattice direction, in units of `2π`, summed over the electrons: a doubly
+    /// occupied band counts twice. The raw, branch-dependent number, reported because everything else
+    /// here is derived from it.
     pub phase: [f64; 3],
     /// The polarization quantum along each lattice vector, `a_α/Ω`. Two polarizations describe the
     /// same physical state if they differ by an integer combination of these.
@@ -144,7 +143,7 @@ impl BerryPolarization {
 /// Returns zero for a singular matrix rather than failing: a vanishing overlap between adjacent
 /// points on a string is a real condition (the string is too coarse to follow the manifold), and
 /// the caller reports it against that cause rather than as an error from inside a loop.
-fn determinant(mut a: Vec<Vec<[f64; 2]>>) -> [f64; 2] {
+pub(crate) fn determinant(mut a: Vec<Vec<[f64; 2]>>) -> [f64; 2] {
     let n = a.len();
     let mul = |x: [f64; 2], y: [f64; 2]| [x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0]];
     let norm = |x: [f64; 2]| (x[0] * x[0] + x[1] * x[1]).sqrt();
@@ -190,34 +189,185 @@ fn determinant(mut a: Vec<Vec<[f64; 2]>>) -> [f64; 2] {
     det
 }
 
-/// `S_mn = Σ_μ c*_{μm}(left) e^{−i b·τ_μ} c_{μn}(right)`, over the lowest `n_occ` bands.
+/// `e^{−i b·r}` for the step `b` between two points of a string, block diagonal in atoms.
 ///
-/// `phase_per_ao` is `e^{−i b·τ_μ}` precomputed per orbital, since it is the same for every pair
-/// of bands and depends only on the step.
-fn overlap_block(
-    left: &CMatrix,
-    right: &CMatrix,
-    phase_per_ao: &[[f64; 2]],
-    n_occ: usize,
-) -> Vec<Vec<[f64; 2]>> {
-    let nao = phase_per_ao.len();
+/// Unitary, because `r` is Hermitian inside an atom, so its inverse is its adjoint.
+pub(crate) struct StepOperator {
+    /// `(first orbital, orbital count, row-major block)` per atom.
+    blocks: Vec<(usize, usize, Vec<[f64; 2]>)>,
+}
+
+impl StepOperator {
+    pub(crate) fn new(
+        molecule: &Molecule,
+        basis: &Basis,
+        params: &Pm7Parameters,
+        step: Vec3,
+    ) -> Result<Self> {
+        // The electronic operator is `D = −r`, so `−b·r = b·D`.
+        let d = crate::dipole::dipole_operator(
+            molecule,
+            basis,
+            params,
+            Vec3::zero(),
+            crate::dipole::DipoleTerms::Full,
+        )?;
+        let mut blocks = Vec::with_capacity(molecule.atoms.len());
+        for (atom, a) in molecule.atoms.iter().enumerate() {
+            let (offset, n) = (basis.atom_offset[atom], basis.atom_norb[atom]);
+            if n == 0 {
+                continue;
+            }
+            // The position part commutes with everything in the block and is taken outside it, so
+            // the matrix diagonalized here is small and independent of where the crystal sits.
+            let angle = -step.dot(a.position);
+            let mut hybrid = crate::linalg::Matrix::zeros(n, n);
+            for i in 0..n {
+                for j in 0..n {
+                    if i != j {
+                        hybrid[(i, j)] = (0..3)
+                            .map(|axis| step.get(axis) * d[axis][(offset + i, offset + j)])
+                            .sum();
+                    }
+                }
+            }
+            let (values, vectors) = crate::linalg::symmetric_eigen(&hybrid)?;
+            let mut block = vec![[0.0; 2]; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    for (m, value) in values.iter().enumerate() {
+                        let w = vectors[(i, m)] * vectors[(j, m)];
+                        let phase = angle + value;
+                        block[i * n + j][0] += w * phase.cos();
+                        block[i * n + j][1] += w * phase.sin();
+                    }
+                }
+            }
+            blocks.push((offset, n, block));
+        }
+        Ok(Self { blocks })
+    }
+
+    /// `e^{−i b·r} C`, or `e^{+i b·r} C` when `adjoint`.
+    pub(crate) fn apply(&self, c: &CMatrix, adjoint: bool) -> CMatrix {
+        let mut out = CMatrix::zeros(c.n);
+        for (offset, n, block) in &self.blocks {
+            for i in 0..*n {
+                for j in 0..*n {
+                    let [re, im] = if adjoint {
+                        let [re, im] = block[j * n + i];
+                        [re, -im]
+                    } else {
+                        block[i * n + j]
+                    };
+                    if re == 0.0 && im == 0.0 {
+                        continue;
+                    }
+                    for col in 0..c.n {
+                        let (cr, ci) = c.get(offset + j, col);
+                        let (or, oi) = out.get(offset + i, col);
+                        out.set(
+                            offset + i,
+                            col,
+                            or + re * cr - im * ci,
+                            oi + re * ci + im * cr,
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `S_mn = Σ_μ c*_{μm}(left) c_{μn}(stepped)` over the lowest `n_occ` bands, `stepped` being the
+/// coefficients at the next point with [`StepOperator`] already applied.
+pub(crate) fn overlap_block(left: &CMatrix, stepped: &CMatrix, n_occ: usize) -> Vec<Vec<[f64; 2]>> {
     let mut s = vec![vec![[0.0_f64; 2]; n_occ]; n_occ];
     for (m, row) in s.iter_mut().enumerate() {
         for (n, entry) in row.iter_mut().enumerate() {
-            let mut acc = [0.0_f64; 2];
-            for mu in 0..nao {
+            for mu in 0..left.n {
                 let (lr, li) = left.get(mu, m);
-                let (rr, ri) = right.get(mu, n);
-                // conj(left) * phase * right
-                let p = phase_per_ao[mu];
-                let a = [lr * p[0] + li * p[1], lr * p[1] - li * p[0]];
-                acc[0] += a[0] * rr - a[1] * ri;
-                acc[1] += a[0] * ri + a[1] * rr;
+                let (rr, ri) = stepped.get(mu, n);
+                entry[0] += lr * rr + li * ri;
+                entry[1] += lr * ri - li * rr;
             }
-            *entry = acc;
         }
     }
     s
+}
+
+/// The average of the string phases of one axis, taken on **one branch**.
+///
+/// Each string gives its phase only modulo a whole turn, and a whole turn on one string out of `N`
+/// is `1/N` of the polarization quantum: averaging principal values from strings that happen to
+/// straddle the cut returns a number that is wrong by a fraction of the quantum, which no reduction
+/// afterwards can remove. The phase is a continuous function of the transverse wavevector, so each
+/// string goes on the branch nearest to its neighbour on the transverse mesh. What is left is a
+/// whole turn common to all of them, which is the ambiguity a polarization really has.
+///
+/// `phases[i1 * n2 + i2]`, in turns. The second number is the largest difference between neighbours on that branch,
+/// across the ends of the mesh too, for [`refuse_split_strings`].
+pub(crate) fn average_on_one_branch(phases: &mut [f64], n2: usize) -> (f64, f64) {
+    for i in 1..phases.len() {
+        let neighbour = if i % n2 == 0 { i - n2 } else { i - 1 };
+        let reference = phases[neighbour];
+        phases[i] += (reference - phases[i]).round();
+    }
+    let n1 = phases.len() / n2;
+    let mut apart = 0.0_f64;
+    for (i, here) in phases.iter().enumerate() {
+        let (i1, i2) = (i / n2, i % n2);
+        for next in [((i1 + 1) % n1) * n2 + i2, i1 * n2 + (i2 + 1) % n2] {
+            apart = apart.max((phases[next] - here).abs());
+        }
+    }
+    (phases.iter().sum::<f64>() / phases.len() as f64, apart)
+}
+
+/// The largest difference between neighbouring strings, in turns, that still says which branch they are on.
+///
+/// Half a turn is as near to one branch as to the next. Crystals whose bands turn slowly are below 0.15 at three
+/// points per axis, ZnS and ZnSe reach 0.4, and MgO and CaO, whose oxygen gave up the symmetry of the lattice, are at 0.5.
+const LARGEST_STEP_BETWEEN_STRINGS: f64 = 0.45;
+
+/// Refuse a polarization whose strings are half a turn apart.
+///
+/// Each such string can go either way, the last digit decides which, and the average moves by a fraction of the
+/// quantum that nothing can take out afterwards.
+pub(crate) fn refuse_split_strings(axis: usize, apart: f64) -> Result<()> {
+    if apart <= LARGEST_STEP_BETWEEN_STRINGS {
+        return Ok(());
+    }
+    Err(Pm7Error::InvalidInput(format!(
+        "the polarization along axis {axis} is not defined on this k mesh: the Berry phases of neighbouring strings \
+         are {apart:.2} of a turn apart, and half a turn can be taken either way. The average would jump by a \
+         fraction of the polarization quantum for the smallest field or displacement. A finer mesh across the axis \
+         may resolve it; a solution whose phase does flip by half a turn has no polarization to report"
+    )))
+}
+
+/// Refuse a manifold that is not separated from the bands above it.
+///
+/// The phase follows the lowest `n_occ` bands from point to point. In a metal those are not the
+/// occupied ones, and the number that comes out is the phase of something else.
+pub(crate) fn refuse_without_a_gap(bands: &[Vec<f64>], n_occ: usize) -> Result<()> {
+    let mut homo = f64::NEG_INFINITY;
+    let mut lumo = f64::INFINITY;
+    for e in bands {
+        homo = homo.max(e[n_occ - 1]);
+        if let Some(&next) = e.get(n_occ) {
+            lumo = lumo.min(next);
+        }
+    }
+    if lumo - homo > 1.0e-6 {
+        return Ok(());
+    }
+    Err(Pm7Error::InvalidInput(format!(
+        "the bands cross the Fermi level: the highest of the lowest {n_occ} bands reaches \
+         {homo:.6} eV and the next one comes down to {lumo:.6} eV. A Berry-phase polarization is \
+         the phase of a filled manifold, so it is defined for an insulator only"
+    )))
 }
 
 /// The Berry-phase polarization of a periodic cell.
@@ -263,8 +413,23 @@ pub fn berry_polarization(
     let pbc = options
         .pbc_for(molecule)
         .ok_or_else(|| Pm7Error::InvalidInput("a Berry phase needs periodic options".into()))?;
-    let scf = crate::scf::run_pm7(molecule, params, options)?;
     let basis = Basis::build(molecule, params)?;
+    // The points of the longest set of strings, which has no bound in the input.
+    let mesh = pbc.kmesh.divisions();
+    let mut along = mesh;
+    along[(0..3).min_by_key(|&axis| mesh[axis]).unwrap_or(0)] = strings;
+    let mut sampled = pbc.clone();
+    sampled.kmesh = crate::pbc::KMesh::grid(along[0], along[1], along[2]);
+    sampled.kmesh.validate()?;
+    crate::memory::guard_periodic(
+        basis.nao,
+        molecule.atoms.len(),
+        basis.aos.iter().any(|ao| ao.orb > 3),
+        &cell,
+        &sampled,
+        options.max_memory_mb,
+    )?;
+    let scf = crate::scf::run_pm7(molecule, params, options)?;
     let core = crate::hamiltonian::build_core_periodic_field(
         molecule,
         &basis,
@@ -288,41 +453,18 @@ pub fn berry_polarization(
         .clone();
     let focks = crate::dfpt::converged_spin_focks(molecule, &basis, params, &core, &scf, &density)?;
 
-    // Where each orbital sits: its atom's position. The same approximation the dipole operator
-    // makes, and using anything else would make the two disagree about the same crystal.
-    let mut tau = vec![Vec3::zero(); basis.nao];
-    for (a, atom) in molecule.atoms.iter().enumerate() {
-        let start = basis.atom_offset[a];
-        for slot in tau[start..start + basis.atom_norb[a]].iter_mut() {
-            *slot = atom.position;
-        }
-    }
-
     // How many bands are filled, and what each holds. A restricted calculation has one manifold of
-    // doubly occupied bands; an unrestricted one has two manifolds of singly occupied bands.
-    let n_elec: f64 = molecule
-        .atoms
-        .iter()
-        .map(|atom| params.element(atom.z).map(|e| e.core_charge).unwrap_or(0.0))
-        .sum::<f64>()
-        - options.charge;
+    // doubly occupied bands; an unrestricted one has two manifolds of singly occupied bands. A spin
+    // with no electrons has no manifold and contributes no phase.
+    let (n_alpha, n_beta) = crate::scf::electron_counts(molecule, params, options, basis.nao)?;
     let manifolds: Vec<(usize, usize, f64)> = if scf.unrestricted {
-        let total = n_elec.round() as usize;
-        let unpaired = options.multiplicity.saturating_sub(1);
-        let n_beta = (total - unpaired) / 2;
-        vec![(0, total - n_beta, 1.0), (1, n_beta, 1.0)]
+        vec![(0, n_alpha, 1.0), (1, n_beta, 1.0)]
     } else {
-        vec![(0, (n_elec / 2.0).round() as usize, 2.0)]
-    };
-    for (_, n_occ, _) in &manifolds {
-        if *n_occ == 0 || *n_occ > basis.nao {
-            return Err(Pm7Error::InvalidInput(format!(
-                "the occupied manifold has {n_occ} bands against {} orbitals; a Berry phase needs \
-                 a filled manifold to follow from one k point to the next",
-                basis.nao
-            )));
-        }
+        vec![(0, n_alpha, 2.0)]
     }
+    .into_iter()
+    .filter(|(_, n_occ, _)| *n_occ > 0)
+    .collect();
 
     let reciprocal = cell.reciprocal_2pi();
     let divisions = pbc.kmesh.divisions();
@@ -330,21 +472,22 @@ pub fn berry_polarization(
 
     for axis in 0..3 {
         let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
-        let mut total_phase = 0.0_f64;
-        let mut transverse = 0usize;
+        let (n1, n2) = (divisions[t1].max(1), divisions[t2].max(1));
+        // The step between adjacent points, in Cartesian reciprocal space.
+        let step = StepOperator::new(molecule, &basis, params, reciprocal[axis] / strings as f64)?;
 
-        for i1 in 0..divisions[t1].max(1) {
-            for i2 in 0..divisions[t2].max(1) {
-                let mut base = [0.0_f64; 3];
-                base[t1] = i1 as f64 / divisions[t1].max(1) as f64;
-                base[t2] = i2 as f64 / divisions[t2].max(1) as f64;
-
-                let mut string_phase = 0.0_f64;
-                for &(spin, n_occ, weight) in &manifolds {
+        for &(spin, n_occ, weight) in &manifolds {
+            let mut phases = Vec::with_capacity(n1 * n2);
+            // Of every string, because the band that crosses may do so between two of them.
+            let mut bands = Vec::with_capacity(n1 * n2 * strings);
+            for i1 in 0..n1 {
+                for i2 in 0..n2 {
                     let mut coefficients: Vec<CMatrix> = Vec::with_capacity(strings);
                     for j in 0..strings {
-                        let mut frac = base;
+                        let mut frac = [0.0_f64; 3];
                         frac[axis] = j as f64 / strings as f64;
+                        frac[t1] = pbc.kmesh.point_along(t1, i1);
+                        frac[t2] = pbc.kmesh.point_along(t2, i2);
                         let mut cart = Vec3::zero();
                         for d in 0..3 {
                             cart += reciprocal[d] * frac[d];
@@ -355,31 +498,21 @@ pub fn berry_polarization(
                             weight: 1.0,
                             time_reversal_pair: false,
                         };
-                        let (_, vectors) = focks[spin].at_k(&k).hermitian_eigen()?;
+                        let (energies, vectors) = focks[spin].at_k(&k).hermitian_eigen()?;
+                        bands.push(energies);
                         coefficients.push(vectors);
                     }
-
-                    // `b`, the step between adjacent points, in Cartesian reciprocal space.
-                    let step = reciprocal[axis] / strings as f64;
-                    let phase_per_ao: Vec<[f64; 2]> = tau
-                        .iter()
-                        .map(|position| {
-                            let angle = -step.dot(*position);
-                            [angle.cos(), angle.sin()]
-                        })
-                        .collect();
 
                     let mut accumulated = [1.0_f64, 0.0];
                     for j in 0..strings {
                         // The last link closes onto `k_0 + G`, whose coefficients *are* the `k_0`
                         // coefficients in this gauge — see the module note. So it is an ordinary
-                        // link with the same step factor, and the `e^{−iG·τ}` that closes the loop
-                        // is the product of the `J` steps rather than an extra term on one of them.
+                        // link with the same step, and the `e^{−iG·τ}` that closes the loop is the
+                        // product of the `J` steps rather than an extra term on one of them.
                         let right = if j + 1 == strings { 0 } else { j + 1 };
                         let block = overlap_block(
                             &coefficients[j],
-                            &coefficients[right],
-                            &phase_per_ao,
+                            &step.apply(&coefficients[right], false),
                             n_occ,
                         );
                         let d = determinant(block);
@@ -401,14 +534,14 @@ pub fn berry_polarization(
                         let n = (next[0] * next[0] + next[1] * next[1]).sqrt();
                         accumulated = [next[0] / n, next[1] / n];
                     }
-                    string_phase +=
-                        weight * accumulated[1].atan2(accumulated[0]) / std::f64::consts::TAU;
+                    phases.push(accumulated[1].atan2(accumulated[0]) / std::f64::consts::TAU);
                 }
-                total_phase += string_phase;
-                transverse += 1;
             }
+            refuse_without_a_gap(&bands, n_occ)?;
+            let (average, apart) = average_on_one_branch(&mut phases, n2);
+            refuse_split_strings(axis, apart)?;
+            phase[axis] += weight * average;
         }
-        phase[axis] = total_phase / transverse as f64;
     }
 
     let volume = cell.measure();

@@ -44,7 +44,7 @@ pub mod sparse;
 
 use crate::basis::Basis;
 use crate::error::{Pm7Error, Result};
-use crate::linalg::{symmetric_eigen, Matrix};
+use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm7Parameters;
 use crate::scf::{Pm7Options, ScfReference};
@@ -68,7 +68,8 @@ pub struct DandcOptions {
     pub fermi_width_ev: f64,
     /// Maximum SCF iterations.
     pub max_scf: usize,
-    /// Density convergence threshold (RMS over the stored blocks).
+    /// Convergence threshold: the RMS change of the density over the stored blocks, and the change of
+    /// the energy between two iterations in eV.
     pub p_tol: f64,
     /// Linear mixing factor for the density.
     pub mixing: f64,
@@ -116,14 +117,20 @@ impl DandcOptions {
 /// What a divide-and-conquer SCF produces.
 #[derive(Clone, Debug)]
 pub struct DandcResult {
-    /// Global density, as atom-pair blocks.
+    /// Global density, as atom-pair blocks. For a periodic cell the translation of a pair counts
+    /// between the atoms **wrapped into the cell** ([`Molecule::wrapped`]).
     pub density: SparseDensity,
     /// Spin density `P_α − P_β`, for an unrestricted run.
     pub spin_density: Option<SparseDensity>,
-    /// The common chemical potential, in eV.
+    /// The common chemical potential, in eV; that of the α electrons for an unrestricted run.
     pub fermi_ev: f64,
+    /// The chemical potential of the β electrons, for an unrestricted run.
+    pub fermi_beta_ev: Option<f64>,
     /// Electronic energy in eV.
     pub electronic_ev: f64,
+    /// `−TS` of the common occupation, in eV. What the forces differentiate is the energy plus this.
+    pub entropy_ev: f64,
+    /// Always true: a run that does not converge is an error.
     pub converged: bool,
     pub iterations: usize,
     pub density_error: f64,
@@ -134,7 +141,90 @@ pub struct DandcResult {
     pub unrestricted: bool,
 }
 
-/// Run a divide-and-conquer SCF.
+impl DandcResult {
+    /// [`Self::electronic_ev`] in Hartree.
+    pub fn electronic_hartree(&self) -> f64 {
+        self.electronic_ev * crate::constants::EV_TO_HARTREE
+    }
+
+    /// [`Self::fermi_ev`] in Hartree.
+    pub fn fermi_hartree(&self) -> f64 {
+        self.fermi_ev * crate::constants::EV_TO_HARTREE
+    }
+
+    /// [`Self::fermi_beta_ev`] in Hartree.
+    pub fn fermi_beta_hartree(&self) -> Option<f64> {
+        self.fermi_beta_ev
+            .map(|e| e * crate::constants::EV_TO_HARTREE)
+    }
+
+    /// [`Self::entropy_ev`] in Hartree.
+    pub fn entropy_hartree(&self) -> f64 {
+        self.entropy_ev * crate::constants::EV_TO_HARTREE
+    }
+}
+
+/// Refuse the settings this driver has no use for, instead of returning an answer without them.
+fn refuse_unused_options(
+    molecule: &Molecule,
+    params: &Pm7Parameters,
+    options: &Pm7Options,
+) -> Result<()> {
+    let refuse = |what: &str| {
+        Err(Pm7Error::InvalidInput(format!(
+            "{what} by the divide-and-conquer SCF. Use the exact SCF (`run_pm7`) for it, or drop \
+             the setting."
+        )))
+    };
+    if options.method != params.method {
+        return Err(Pm7Error::InvalidInput(format!(
+            "options method `{}` does not match parameter method `{}`",
+            options.method, params.method
+        )));
+    }
+    if options.stability != crate::stability::ScfStability::Off {
+        return refuse("the SCF stability analysis is not supported");
+    }
+    let defaults = Pm7Options::default();
+    if options.accelerator != defaults.accelerator || options.level_shift != defaults.level_shift {
+        return refuse("an SCF accelerator or a level shift is not used");
+    }
+    if !options.use_diis {
+        return refuse("DIIS is not used, so it cannot be turned off");
+    }
+    if options.exchange_cutoff.is_some() {
+        return refuse("an exchange cutoff is not supported");
+    }
+    if options.cphf_max_iterations != defaults.cphf_max_iterations {
+        return refuse("no orbital response is solved, so `cphf_max_iterations` is not used");
+    }
+    if options.dipole_origin != defaults.dipole_origin {
+        return refuse("no dipole is reported, so a `dipole_origin` is not used");
+    }
+    if options.initial_density.is_some() || options.initial_spin_density.is_some() {
+        return refuse("a starting density is not supported");
+    }
+    if let Some(pbc) = options.pbc_for(molecule) {
+        pbc.validate()?;
+        if pbc.mode != crate::pbc::PbcMode::Ewald {
+            return refuse("`PbcMode::MopacCluster` is not supported");
+        }
+        // Buffers of images stand in for the k mesh: a subsystem sees the crystal around its core,
+        // not a cell with one Bloch phase.
+        if !matches!(pbc.smearing, crate::pbc::Smearing::None) {
+            return refuse("a `smearing` setting is not used");
+        }
+        if !matches!(pbc.kmesh, crate::pbc::KMesh::Gamma) {
+            return refuse("a k-point mesh is not supported");
+        }
+    }
+    Ok(())
+}
+
+/// Run a divide-and-conquer SCF. One that does not converge is an error.
+///
+/// The iteration limit and the tolerance are those of [`DandcOptions`]; `max_scf`, `p_tol` and `e_tol` of
+/// [`Pm7Options`] belong to the exact SCF and are not read here.
 pub fn run_dandc(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -159,6 +249,10 @@ pub fn run_dandc(
                 .into(),
         ));
     }
+    refuse_unused_options(molecule, params, options)?;
+    // Buffers are drawn from the images around the home cell, and the density is labelled by the
+    // translations between atoms, so both start from atoms that are inside it.
+    let molecule = &molecule.wrapped();
     dandc.validate()?;
     let basis = Basis::build(molecule, params)?;
     let n_atoms = molecule.atoms.len();
@@ -213,12 +307,12 @@ pub fn run_dandc(
 
     // The sparsity pattern is the union of the subsystems' own atom pairs — exactly the pairs
     // divide and conquer can say anything about, and nothing more.
-    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
+    let mut neighbours: Vec<Vec<(usize, [i32; 3])>> = vec![Vec::new(); n_atoms];
     for s in &parts.subsystems {
         for i in 0..s.len() {
             for j in 0..s.len() {
                 if s.weight(i, j) > 0.0 {
-                    neighbours[s.parent[i]].push(s.parent[j]);
+                    neighbours[s.parent[i]].push((s.parent[j], s.relative(i, j)));
                 }
             }
         }
@@ -238,7 +332,9 @@ pub fn run_dandc(
             for j in 0..s.len() {
                 let w = s.weight(i, j);
                 if w > 0.0 {
-                    if let Some(slot) = density.pair_slot(s.parent[i], s.parent[j]) {
+                    if let Some(slot) =
+                        density.pair_slot(s.parent[i], s.parent[j], s.relative(i, j))
+                    {
                         weight_total[slot] += w;
                     }
                 }
@@ -250,24 +346,24 @@ pub fn run_dandc(
         .map(|w| if *w > 1.0e-12 { 1.0 / w } else { 0.0 })
         .collect();
 
-    // Electron count, and whether the run is unrestricted.
-    let core_electrons: f64 = molecule
-        .atoms
-        .iter()
-        .map(|a| params.element(a.z).map(|e| e.core_charge).unwrap_or(0.0))
-        .sum();
-    let n_elec = core_electrons - options.charge;
-    if n_elec < -1.0e-9 {
-        return Err(Pm7Error::InvalidInput(
-            "the divide-and-conquer driver was given a system with negative electron count".into(),
-        ));
-    }
+    // Electron count, and whether the run is unrestricted. The same checks as the exact SCF: a
+    // chemical potential would otherwise fill a system whose multiplicity it cannot have.
+    let (n_alpha, n_beta) = crate::scf::electron_counts(molecule, params, options, basis.nao)?;
+    let n_elec = (n_alpha + n_beta) as f64;
     let unrestricted = match options.reference {
         ScfReference::Unrestricted => true,
-        ScfReference::Restricted => false,
-        ScfReference::Auto => options.multiplicity > 1,
+        ScfReference::Restricted => {
+            if n_alpha != n_beta {
+                return Err(Pm7Error::InvalidInput(format!(
+                    "restricted (RHF) needs a closed shell, but multiplicity {} gives \
+                     {n_alpha}α/{n_beta}β; use UHF",
+                    options.multiplicity
+                )));
+            }
+            false
+        }
+        ScfReference::Auto => n_alpha != n_beta,
     };
-    let n_beta_extra = (options.multiplicity as f64 - 1.0) * 0.5;
 
     // Atomic-density starting guess, scattered into the sparse diagonal blocks.
     let guess = crate::scf::sad_density(molecule, &basis, params, n_elec)?;
@@ -280,37 +376,55 @@ pub fn run_dandc(
                 block[i * na + j] = guess[(off + i, off + j)];
             }
         }
-        density.accumulate(a, a, 1.0, &block);
+        density.accumulate(a, a, [0, 0, 0], 1.0, &block);
     }
     let mut spin_density = unrestricted.then(|| {
         let mut s = SparseDensity::with_pattern(&norb, &neighbours);
         // Start the spin density from a scaled copy of the total: the driver only needs a
-        // symmetry-broken seed, and the SCF finds the rest.
+        // symmetry-broken seed, and the SCF finds the rest. With as many α as β electrons the seed
+        // alternates from atom to atom, or the two spins would stay equal for ever.
+        let signs = alternating_signs(molecule);
         for a in 0..n_atoms {
             let na = norb[a];
             let mut block = vec![0.0; na * na];
             let view = density.block(a, a);
-            let scale = if core_electrons > 0.0 {
-                2.0 * n_beta_extra / core_electrons
+            let scale = if n_alpha == n_beta {
+                0.5 * signs[a]
             } else {
-                0.0
+                (n_alpha as f64 - n_beta as f64) / n_elec
             };
             for i in 0..na {
                 block[i * na + i] = scale * view.get(i, i);
             }
-            s.accumulate(a, a, 1.0, &block);
+            s.accumulate(a, a, [0, 0, 0], 1.0, &block);
         }
         s
     });
 
-    let mut fermi_ev = 0.0;
+    // One chemical potential per spin channel: `[E_F]` restricted, `[E_F^α, E_F^β]` unrestricted.
+    let mut fermi = vec![0.0];
     let mut converged = false;
     let mut density_error = f64::INFINITY;
     let mut iterations = 0;
     let mut electronic_ev = 0.0;
+    let mut entropy_ev = 0.0;
 
     // Geometry-only, so it is built once rather than once per iteration.
     let far = far_field(molecule, params, options)?;
+    // `½ Σ_AB Z_A M_AB Z_B`, the core–core half of the lattice sum. For a molecule it is part of the
+    // pairwise core–core energy; `core_core_energy_periodic` leaves every monopole to the Ewald sum,
+    // and the exact path picks this one up through its net charges.
+    let lattice_ev = match far.ewald {
+        None => 0.0,
+        Some(_) => {
+            0.5 * far
+                .cores
+                .iter()
+                .zip(&far.nuclear)
+                .map(|(z, v)| z * v)
+                .sum::<f64>()
+        }
+    };
 
     for iteration in 0..dandc.max_scf {
         iterations = iteration + 1;
@@ -332,14 +446,42 @@ pub fn run_dandc(
                         v_ext,
                         &density,
                         spin_density.as_ref(),
+                        &normalizer,
                     )
                 })
                 .collect()
         };
         let solved = solved?;
 
-        // One chemical potential for the whole system.
-        fermi_ev = find_fermi(&solved, &parts, n_elec, dandc.fermi_width_ev)?;
+        // One chemical potential for the whole system — one per spin when the spins differ, which
+        // is what fixes the multiplicity: a potential shared by both would let electrons change
+        // spin until the levels lined up.
+        fermi = if unrestricted {
+            vec![
+                find_fermi(
+                    &solved,
+                    &parts,
+                    Spin::Alpha,
+                    n_alpha as f64,
+                    dandc.fermi_width_ev,
+                )?,
+                find_fermi(
+                    &solved,
+                    &parts,
+                    Spin::Beta,
+                    n_beta as f64,
+                    dandc.fermi_width_ev,
+                )?,
+            ]
+        } else {
+            vec![find_fermi(
+                &solved,
+                &parts,
+                Spin::Both,
+                n_elec,
+                dandc.fermi_width_ev,
+            )?]
+        };
 
         // Reassemble the global density from the subsystem solutions.
         let mut next = SparseDensity::with_pattern(&norb, &neighbours);
@@ -347,7 +489,8 @@ pub fn run_dandc(
         // Parallel over subsystems, with a **fixed partition and an ordered combination**: each
         // chunk accumulates into its own `SparseDensity` and the partials are folded back in
         // chunk order, so the summation order — and therefore the last bit of every element — is
-        // the same whatever `RAYON_NUM_THREADS` says. `tests/determinism.rs` pins that.
+        // the same whatever `RAYON_NUM_THREADS` says: the number of chunks must not depend on the
+        // number of threads. `tests/determinism.rs` pins that.
         //
         // Chunked rather than one accumulator per subsystem: a `SparseDensity` is an `O(N)`
         // allocation and there are as many subsystems as atoms, so per-subsystem partials would
@@ -356,8 +499,8 @@ pub fn run_dandc(
             use rayon::prelude::*;
             let pairs: Vec<(&Subsystem, &SubsystemSolution)> =
                 parts.subsystems.iter().zip(&solved).collect();
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = pairs.len().div_ceil(threads).max(1);
+            const CHUNKS: usize = 16;
+            let chunk = pairs.len().div_ceil(CHUNKS).max(1);
             let blank = (
                 SparseDensity::with_pattern(&norb, &neighbours),
                 unrestricted.then(|| SparseDensity::with_pattern(&norb, &neighbours)),
@@ -370,20 +513,13 @@ pub fn run_dandc(
                         scatter_density(
                             s,
                             solution,
-                            fermi_ev,
+                            &fermi,
                             dandc.fermi_width_ev,
                             &mut local.0,
                             false,
                         );
                         if let Some(spin) = local.1.as_mut() {
-                            scatter_density(
-                                s,
-                                solution,
-                                fermi_ev,
-                                dandc.fermi_width_ev,
-                                spin,
-                                true,
-                            );
+                            scatter_density(s, solution, &fermi, dandc.fermi_width_ev, spin, true);
                         }
                     }
                     local
@@ -402,22 +538,51 @@ pub fn run_dandc(
         }
 
         density_error = density.rms_diff(&next);
+        let previous_ev = std::mem::replace(
+            &mut electronic_ev,
+            solved.iter().map(|s| s.energy_contribution).sum::<f64>() + lattice_ev,
+        );
+        // Under linear mixing the density is short of the solution in the direction it came from, and
+        // the energy is first order in that: with few empty orbitals to spread over, a density inside
+        // the threshold still left 0.02 kcal/mol on Ne₂.
+        let settled =
+            (electronic_ev - previous_ev).abs() < dandc.p_tol.max(1.0e-12 * electronic_ev.abs());
+        if density_error < dandc.p_tol && settled && iteration > 0 {
+            // The density the orbitals give, not its mixture with the last one.
+            density = next;
+            spin_density = next_spin;
+            let spins: &[Spin] = if unrestricted {
+                &[Spin::Alpha, Spin::Beta]
+            } else {
+                &[Spin::Both]
+            };
+            entropy_ev = spins
+                .iter()
+                .zip(&fermi)
+                .map(|(&spin, &level)| entropy(&solved, &parts, spin, level, dandc.fermi_width_ev))
+                .sum();
+            converged = true;
+            break;
+        }
         density.mix(&next, dandc.mixing);
         if let (Some(current), Some(new)) = (spin_density.as_mut(), next_spin.as_ref()) {
             current.mix(new, dandc.mixing);
         }
-        electronic_ev = solved.iter().map(|s| s.energy_contribution).sum();
-        if density_error < dandc.p_tol {
-            converged = true;
-            break;
-        }
     }
 
+    if !converged {
+        return Err(Pm7Error::ScfNotConverged {
+            iterations,
+            error: density_error,
+        });
+    }
     Ok(DandcResult {
         density,
         spin_density,
-        fermi_ev,
+        fermi_ev: fermi[0],
+        fermi_beta_ev: fermi.get(1).copied(),
         electronic_ev,
+        entropy_ev,
         converged,
         iterations,
         density_error,
@@ -425,6 +590,19 @@ pub fn run_dandc(
         largest_subsystem: parts.largest(),
         unrestricted,
     })
+}
+
+/// `±1` for every atom, each opposite to the nearest atom before it.
+fn alternating_signs(molecule: &Molecule) -> Vec<f64> {
+    let mut signs: Vec<f64> = Vec::with_capacity(molecule.atoms.len());
+    for (a, atom) in molecule.atoms.iter().enumerate() {
+        let nearest = (0..a).min_by(|&i, &j| {
+            let distance = |b: usize| (molecule.atoms[b].position - atom.position).norm();
+            distance(i).total_cmp(&distance(j))
+        });
+        signs.push(nearest.map_or(1.0, |b| -signs[b]));
+    }
+    signs
 }
 
 /// Total energy, gradient and stress at a divide-and-conquer density.
@@ -437,10 +615,27 @@ pub fn run_dandc(
 /// same rate the energy error does, and `tests/dandc.rs` shows both together rather than leaving
 /// the reader to assume.
 pub struct DandcDerivatives {
+    /// Total energy, in eV.
     pub energy_ev: f64,
+    /// The energy plus `−TS`, in eV: the function the gradient and the stress are derivatives of. The two
+    /// differ when levels lie within a few [`DandcOptions::fermi_width_ev`] of the chemical potential.
+    pub free_energy_ev: f64,
+    /// The gradient in Hartree/Bohr.
     pub gradient: Vec<Vec3>,
-    /// `None` for a molecule.
+    /// The stress in Hartree/Bohr^dim. `None` for a molecule.
     pub stress: Option<crate::math::Mat3>,
+}
+
+impl DandcDerivatives {
+    /// [`Self::energy_ev`] in Hartree.
+    pub fn energy_hartree(&self) -> f64 {
+        self.energy_ev * crate::constants::EV_TO_HARTREE
+    }
+
+    /// [`Self::free_energy_ev`] in Hartree.
+    pub fn free_energy_hartree(&self) -> f64 {
+        self.free_energy_ev * crate::constants::EV_TO_HARTREE
+    }
 }
 
 /// Energy, gradient and (for a periodic cell) stress from a converged divide-and-conquer density.
@@ -450,6 +645,8 @@ pub fn dandc_derivatives(
     options: &Pm7Options,
     result: &DandcResult,
 ) -> Result<DandcDerivatives> {
+    // The density's translations count from wrapped atoms; see `run_dandc`.
+    let molecule = &molecule.wrapped();
     let basis = Basis::build(molecule, params)?;
     // The pair loop reads the sparse density directly. It used to `to_dense()` it first, which
     // allocated `N_ao²` — around 512 MB at two thousand atoms — at the one step *after* the
@@ -457,29 +654,36 @@ pub fn dandc_derivatives(
     // purpose is to avoid one. Every read the loop makes is block-local, so nothing about it
     // needed the dense form.
     //
-    // Periodic divide and conquer would need a translation-resolved sparse density; there is no
-    // such thing yet, so a periodic cell keeps the dense path and is bounded as before. Molecular
-    // is what divide and conquer is actually used for.
+    let spin = result.spin_density.as_ref();
     let (gradient, virial) = match options.pbc_for(molecule) {
         None => (
-            crate::gradient::electronic_gradient_sparse(molecule, params, &basis, &result.density)?
-                .into_iter()
-                .zip(crate::repulsion::core_core_gradient(molecule, params)?)
-                .map(|(e, c)| e + c)
-                .collect::<Vec<Vec3>>(),
+            crate::gradient::electronic_gradient_sparse(
+                molecule,
+                params,
+                &basis,
+                &result.density,
+                spin,
+            )?
+            .into_iter()
+            .zip(crate::repulsion::core_core_gradient(molecule, params)?)
+            .map(|(e, c)| e + c)
+            .collect::<Vec<Vec3>>(),
             crate::math::Mat3::zero(),
         ),
-        Some(_) => {
-            let dense = result.density.to_dense(&basis);
-            let density = crate::gradient::TranslatedDensity::Uniform(&dense);
-            crate::gradient::fixed_density_gradient_blocks(molecule, params, density, options)?
-        }
+        Some(pbc) => crate::gradient::sparse_gradient_periodic(
+            molecule,
+            params,
+            &basis,
+            &result.density,
+            spin,
+            &pbc,
+        )?,
     };
     let correction = crate::gradient::correction_gradient_and_virial(molecule, options);
     let gradient: Vec<Vec3> = gradient
         .iter()
         .zip(&correction.0)
-        .map(|(g, c)| *g + *c)
+        .map(|(g, c)| (*g + *c) * crate::constants::EV_TO_HARTREE)
         .collect();
 
     let core_ev = match options.pbc_for(molecule) {
@@ -490,14 +694,12 @@ pub fn dandc_derivatives(
         crate::scf::correction_energy(molecule, options) * crate::constants::KCAL_TO_EV;
     let energy_ev = result.electronic_ev + core_ev + correction_ev;
 
-    let stress = molecule.cell.map(|cell| {
-        virial
-            .plus(&correction.1)
-            .symmetrized()
-            .scaled(1.0 / cell.measure())
-    });
+    let stress = molecule
+        .cell
+        .map(|cell| crate::stress::from_virial(&cell, &virial.plus(&correction.1)));
     Ok(DandcDerivatives {
         energy_ev,
+        free_energy_ev: energy_ev + result.entropy_ev,
         gradient,
         stress,
     })
@@ -525,6 +727,7 @@ fn solve_subsystem(
     v_ext: &EnvironmentField,
     density: &SparseDensity,
     spin: Option<&SparseDensity>,
+    normalizer: &[f64],
 ) -> Result<SubsystemSolution> {
     // The subsystem as a finite cluster. For a periodic parent the buffer atoms carry their image
     // positions, so this is geometrically faithful without ever needing a cell.
@@ -564,54 +767,66 @@ fn solve_subsystem(
 
     // The current global density, restricted to this subsystem.
     let p_local = local_density(s, &basis, density);
-    let mut fock = match spin {
-        None => crate::fock::build_fock(&cluster, &basis, params, &core, &p_local)?,
+    // `(density whose exchange the Fock matrix carries, Fock matrix, weight)`. The energy is
+    // `½ [Tr P H + Σ_σ Tr P^σ F^σ]`; the restricted run folds its two equal spins into one term.
+    let mut channels: Vec<(Matrix, Matrix)> = Vec::with_capacity(2);
+    match spin {
+        None => {
+            let mut fock = crate::fock::build_fock(&cluster, &basis, params, &core, &p_local)?;
+            add_environment(&mut fock);
+            channels.push((p_local.clone(), fock));
+        }
         Some(spin) => {
             let s_local = local_density(s, &basis, spin);
-            let mut pa = p_local.clone();
-            for (v, sv) in pa.as_mut_slice().iter_mut().zip(s_local.as_slice()) {
-                *v = 0.5 * (*v + *sv);
+            for sign in [1.0, -1.0] {
+                let mut own = p_local.clone();
+                for (v, sv) in own.as_mut_slice().iter_mut().zip(s_local.as_slice()) {
+                    *v = 0.5 * (*v + sign * *sv);
+                }
+                let mut fock =
+                    crate::fock::build_fock_spin(&cluster, &basis, params, &core, &p_local, &own)?;
+                add_environment(&mut fock);
+                channels.push((own, fock));
             }
-            crate::fock::build_fock_spin(&cluster, &basis, params, &core, &p_local, &pa)?
         }
-    };
-    add_environment(&mut fock);
-    let (eigenvalues, coefficients) = symmetric_eigen(&fock)?;
-    let beta = match spin {
-        None => None,
-        Some(spin) => {
-            let s_local = local_density(s, &basis, spin);
-            let mut pb = p_local.clone();
-            for (v, sv) in pb.as_mut_slice().iter_mut().zip(s_local.as_slice()) {
-                *v = 0.5 * (*v - *sv);
-            }
-            let mut fb =
-                crate::fock::build_fock_spin(&cluster, &basis, params, &core, &p_local, &pb)?;
-            add_environment(&mut fb);
-            Some(symmetric_eigen(&fb)?)
-        }
-    };
+    }
 
-    // Energy: `½ Σ_{μν} w_μν P_μν (H + F)_μν`, over this subsystem's weighted pairs. Summing this
-    // over subsystems gives the whole electronic energy because the weights are a partition of
-    // unity over the pairs any subsystem holds.
+    // Energy: `½ Σ_{μν} w_μν [P_μν H_μν + Σ_σ P^σ_μν F^σ_μν]`, over this subsystem's weighted pairs,
+    // with the weights normalized exactly as the density they are contracted with was. Summing
+    // this over subsystems gives the whole electronic energy because the weights are a partition
+    // of unity over the pairs any subsystem holds.
     let mut energy_contribution = 0.0;
     for i in 0..s.len() {
         for j in 0..s.len() {
-            let w = s.weight(i, j);
+            let mut w = s.weight(i, j);
             if w == 0.0 {
                 continue;
+            }
+            if let Some(slot) = density.pair_slot(s.parent[i], s.parent[j], s.relative(i, j)) {
+                w *= normalizer[slot];
             }
             let (oi, oj) = (basis.atom_offset[i], basis.atom_offset[j]);
             for mu in 0..basis.atom_norb[i] {
                 for nu in 0..basis.atom_norb[j] {
-                    let p = p_local[(oi + mu, oj + nu)];
-                    energy_contribution +=
-                        0.5 * w * p * (core.h_core[(oi + mu, oj + nu)] + fock[(oi + mu, oj + nu)]);
+                    let at = (oi + mu, oj + nu);
+                    let mut e = p_local[at] * core.h_core[at];
+                    for (own, fock) in &channels {
+                        e += own[at] * fock[at];
+                    }
+                    energy_contribution += 0.5 * w * e;
                 }
             }
         }
     }
+    let mut spectra = channels
+        .iter()
+        // On this thread alone: the subsystems are what runs in parallel, and the answer must not
+        // depend on how many threads are left over.
+        .map(|(_, fock)| crate::linalg::symmetric_eigen_sequential(fock))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter();
+    let (eigenvalues, coefficients) = spectra.next().expect("at least one spin channel");
+    let beta = spectra.next();
     let _ = options;
 
     Ok(SubsystemSolution {
@@ -629,7 +844,7 @@ fn local_density(s: &Subsystem, basis: &Basis, density: &SparseDensity) -> Matri
     let mut p = Matrix::zeros(basis.nao, basis.nao);
     for i in 0..s.len() {
         for j in 0..s.len() {
-            let block = density.block(s.parent[i], s.parent[j]);
+            let block = density.block_at(s.parent[i], s.parent[j], s.relative(i, j));
             if block.is_empty() {
                 continue;
             }
@@ -657,6 +872,15 @@ fn occupation(e: f64, fermi: f64, width: f64) -> f64 {
     }
 }
 
+/// Which electrons a chemical potential is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spin {
+    /// Both at once, in a restricted run.
+    Both,
+    Alpha,
+    Beta,
+}
+
 /// One `(eigenvalue, weighted norm, spin scale)` per state, precomputed for the Fermi bisection.
 ///
 /// The norm `Σ_μ w_μμ |C_μ,index|²` is what makes a subsystem's electron count a *weighted* trace
@@ -664,7 +888,11 @@ fn occupation(e: f64, fermi: f64, width: f64) -> f64 {
 /// chemical potential. Recomputing it inside the bisection meant redoing `O(Σ_α m_α²)` work on
 /// every one of 200 steps; hoisting it makes the search `O(Σ m_α² + 200 Σ m_α)`, and turns what
 /// was the largest remaining serial stage into a scan over a flat array.
-fn weighted_spectrum(solved: &[SubsystemSolution], parts: &Partitioning) -> Vec<Vec<(f64, f64)>> {
+fn weighted_spectrum(
+    solved: &[SubsystemSolution],
+    parts: &Partitioning,
+    spin: Spin,
+) -> Vec<Vec<(f64, f64)>> {
     use rayon::prelude::*;
     // Grouped **per subsystem**, not flattened. `count` sums each subsystem to a partial and then
     // sums the partials, exactly as the previous per-subsystem `map(...).sum()` did — flattening
@@ -674,36 +902,29 @@ fn weighted_spectrum(solved: &[SubsystemSolution], parts: &Partitioning) -> Vec<
         .par_iter()
         .zip(&parts.subsystems)
         .map(|(solution, s)| {
-            let channels: [(&[f64], &Matrix, f64); 2] = match &solution.beta {
-                None => [
-                    (&solution.eigenvalues, &solution.coefficients, 1.0),
-                    (&[], &solution.coefficients, 0.0),
-                ],
-                Some((eb, cb)) => [
-                    (&solution.eigenvalues, &solution.coefficients, 0.5),
-                    (eb, cb, 0.5),
-                ],
+            // `occupation` counts both spins, so one spin on its own is half of it.
+            let (eps, c, scale) = match (spin, &solution.beta) {
+                (Spin::Both, _) => (&solution.eigenvalues, &solution.coefficients, 1.0),
+                (Spin::Beta, Some((eps, c))) => (eps, c, 0.5),
+                (Spin::Alpha | Spin::Beta, _) => {
+                    (&solution.eigenvalues, &solution.coefficients, 0.5)
+                }
             };
             let mut out = Vec::new();
-            for (eps, c, scale) in channels {
-                if scale == 0.0 {
-                    continue;
-                }
-                for (index, &e) in eps.iter().enumerate() {
-                    let mut norm = 0.0;
-                    for i in 0..s.len() {
-                        let w = s.weight(i, i);
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let off = solution.offset[i];
-                        for mu in 0..solution.norb[i] {
-                            let v = c[(off + mu, index)];
-                            norm += w * v * v;
-                        }
+            for (index, &e) in eps.iter().enumerate() {
+                let mut norm = 0.0;
+                for i in 0..s.len() {
+                    let w = s.weight(i, i);
+                    if w == 0.0 {
+                        continue;
                     }
-                    out.push((e, scale * norm));
+                    let off = solution.offset[i];
+                    for mu in 0..solution.norb[i] {
+                        let v = c[(off + mu, index)];
+                        norm += w * v * v;
+                    }
                 }
+                out.push((e, scale * norm));
             }
             out
         })
@@ -711,14 +932,16 @@ fn weighted_spectrum(solved: &[SubsystemSolution], parts: &Partitioning) -> Vec<
     per_subsystem
 }
 
-/// The chemical potential that puts `n_elec` electrons into the weighted subsystem spectra.
+/// The chemical potential that puts `n_elec` electrons of `spin` into the weighted subsystem
+/// spectra.
 fn find_fermi(
     solved: &[SubsystemSolution],
     parts: &Partitioning,
+    spin: Spin,
     n_elec: f64,
     width: f64,
 ) -> Result<f64> {
-    let spectrum = weighted_spectrum(solved, parts);
+    let spectrum = weighted_spectrum(solved, parts, spin);
     let count = |fermi: f64| -> f64 {
         spectrum
             .iter()
@@ -740,52 +963,94 @@ fn find_fermi(
             })
             .sum()
     };
-    let (mut lo, mut hi) = (-500.0_f64, 500.0_f64);
-    if count(lo) > n_elec || count(hi) < n_elec {
+    let levels = || spectrum.iter().flatten().map(|(e, _)| *e);
+    let (bottom, top) = levels().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), e| {
+        (lo.min(e), hi.max(e))
+    });
+    // Far enough outside that every level is empty, or full, to the last bit.
+    let (lo, hi) = (bottom - 50.0 * width, top + 50.0 * width);
+    // A channel whose every orbital is filled (a lanthanide halide, Ne) holds its electrons only to
+    // the rounding of the weights.
+    let rounding = 1.0e-9 * n_elec.max(1.0);
+    let capacity = count(hi);
+    if capacity.is_nan() || n_elec < 0.0 || capacity < n_elec - rounding {
         return Err(Pm7Error::InvalidInput(format!(
-            "no chemical potential in [-500, 500] eV holds {n_elec} electrons; the subsystem \
-             spectra span {:.3} to {:.3} eV",
-            solved
-                .iter()
-                .filter_map(|s| s.eigenvalues.first().copied())
-                .fold(f64::INFINITY, f64::min),
-            solved
-                .iter()
-                .filter_map(|s| s.eigenvalues.last().copied())
-                .fold(f64::NEG_INFINITY, f64::max),
+            "the subsystems hold {capacity:.6} electrons and {n_elec} are to be placed; their \
+             spectra span {bottom:.3} to {top:.3} eV"
         )));
     }
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if count(mid) < n_elec {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-        if hi - lo < 1.0e-12 {
-            break;
-        }
+    if capacity <= n_elec + rounding {
+        return Ok(hi);
     }
-    Ok(0.5 * (lo + hi))
+    // Across a gap the count is the same to rounding, and where it passes `n_elec` there is noise. The
+    // two ends of that stretch are found instead, and the level is put in its middle.
+    let edge = |wanted: f64| -> f64 {
+        let (mut lo, mut hi) = (lo, hi);
+        while hi - lo > 1.0e-12 {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            if count(mid) < wanted {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let noise = 1.0e-10 * n_elec.max(1.0);
+    Ok(0.5 * (edge(n_elec - noise) + edge(n_elec + noise)))
 }
+
+/// `−TS` of one spin's occupation of the weighted subsystem spectra, in eV.
+fn entropy(
+    solved: &[SubsystemSolution],
+    parts: &Partitioning,
+    spin: Spin,
+    fermi: f64,
+    width: f64,
+) -> f64 {
+    let per_spin_orbital = |n: f64| -> f64 {
+        if n <= 0.0 || n >= 1.0 {
+            0.0
+        } else {
+            n * n.ln() + (1.0 - n) * (1.0 - n).ln()
+        }
+    };
+    weighted_spectrum(solved, parts, spin)
+        .iter()
+        .flatten()
+        // The weights count both spins, as `occupation` does.
+        .map(|(e, weight)| 2.0 * weight * per_spin_orbital(0.5 * occupation(*e, fermi, width)))
+        .sum::<f64>()
+        * width
+}
+
 /// Add this subsystem's weighted density into the global one.
 fn scatter_density(
     s: &Subsystem,
     solution: &SubsystemSolution,
-    fermi: f64,
+    fermi: &[f64],
     width: f64,
     out: &mut SparseDensity,
     spin: bool,
 ) {
-    let channels: Vec<(&[f64], &Matrix, f64)> = match &solution.beta {
+    let channels: Vec<(&[f64], &Matrix, f64, f64)> = match &solution.beta {
         None => vec![(
             solution.eigenvalues.as_slice(),
             &solution.coefficients,
             if spin { 0.0 } else { 1.0 },
+            fermi[0],
         )],
         Some((eb, cb)) => vec![
-            (solution.eigenvalues.as_slice(), &solution.coefficients, 0.5),
-            (eb, cb, if spin { -0.5 } else { 0.5 }),
+            (
+                solution.eigenvalues.as_slice(),
+                &solution.coefficients,
+                0.5,
+                fermi[0],
+            ),
+            (eb, cb, if spin { -0.5 } else { 0.5 }, fermi[1]),
         ],
     };
     for i in 0..s.len() {
@@ -797,12 +1062,12 @@ fn scatter_density(
             let (na, nb) = (solution.norb[i], solution.norb[j]);
             let (oi, oj) = (solution.offset[i], solution.offset[j]);
             let mut block = vec![0.0; na * nb];
-            for (eps, c, scale) in &channels {
+            for (eps, c, scale, fermi) in &channels {
                 if *scale == 0.0 {
                     continue;
                 }
                 for (index, &e) in eps.iter().enumerate() {
-                    let f = occupation(e, fermi, width) * scale;
+                    let f = occupation(e, *fermi, width) * scale;
                     if f.abs() < 1.0e-14 {
                         continue;
                     }
@@ -814,7 +1079,7 @@ fn scatter_density(
                     }
                 }
             }
-            out.accumulate(s.parent[i], s.parent[j], w, &block);
+            out.accumulate(s.parent[i], s.parent[j], s.relative(i, j), w, &block);
         }
     }
 }

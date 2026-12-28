@@ -14,7 +14,7 @@ fn params() -> Pm7Parameters {
 
 fn options() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-10,
+        e_tol: 3.7e-12,
         p_tol: 1.0e-8,
         max_scf: 400,
         ..Pm7Options::default()

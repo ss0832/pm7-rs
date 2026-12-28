@@ -27,7 +27,7 @@
 //! `docs/theory.md`, convention C-1.
 
 use crate::basis::Basis;
-use crate::constants::PM7_A0;
+use crate::constants::{HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM, PM7_A0};
 use crate::dipole::{dipole_operator, DipoleTerms};
 use crate::error::{Pm7Error, Result};
 use crate::linalg::Matrix;
@@ -35,17 +35,36 @@ use crate::math::Vec3;
 use crate::params::Pm7Parameters;
 use crate::system::Molecule;
 
-/// A uniform external electric field in **volts per Ångström**, MOPAC's `FIELD=` units and sign.
+/// A uniform external electric field, with the sign of MOPAC's `FIELD=`.
+///
+/// [`Self::new`] takes atomic units (Hartree/(e·Bohr), 51.42 V/Å); [`Self::from_volts_per_angstrom`]
+/// takes the number MOPAC's `FIELD=` does, which is also what is stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExternalField {
     pub volts_per_angstrom: [f64; 3],
 }
 
 impl ExternalField {
+    /// From components in atomic units, Hartree/(e·Bohr).
     pub fn new(x: f64, y: f64, z: f64) -> Self {
+        Self::from_volts_per_angstrom(
+            x * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM,
+            y * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM,
+            z * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM,
+        )
+    }
+
+    /// From components in V/Å, MOPAC's `FIELD=(x,y,z)`.
+    pub fn from_volts_per_angstrom(x: f64, y: f64, z: f64) -> Self {
         Self {
             volts_per_angstrom: [x, y, z],
         }
+    }
+
+    /// The components in atomic units, Hartree/(e·Bohr).
+    pub fn atomic_units(&self) -> Vec3 {
+        let [x, y, z] = self.volts_per_angstrom;
+        Vec3::new(x, y, z) * (1.0 / HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM)
     }
 
     /// MOPAC's `fldon` test (`hcore.F90:149-150`): an exact zero, not a tolerance.
@@ -185,10 +204,14 @@ pub fn validate_for(molecule: &Molecule, field: &ExternalField) -> Result<()> {
         let projection = f.dot(*lattice) / lattice.norm();
         if projection.abs() > 1.0e-12 {
             return Err(Pm7Error::InvalidInput(format!(
-                "a uniform electric field has a component of {projection:.3e} V/Angstrom along \
-                 periodic lattice direction {axis}, where the potential -f.r is unbounded. Use a \
-                 field along a non-periodic direction, or `dfpt::dynamical_matrix_dfpt`, which \
-                 takes the field through the commutator [H, r] instead."
+                "a uniform electric field has a component of {:.3e} atomic units ({projection:.3e} \
+                 V/Angstrom) along periodic lattice direction {}, where the potential -f.r is \
+                 unbounded. Use a field along a non-periodic direction. For the response to a field \
+                 along a periodic one there are the Born charges and the polarizability \
+                 (`born_and_dielectric`, `born` on the command line), and for a finite field \
+                 `run_finite_field` (`finite_field` in Python).",
+                projection * crate::constants::EV_TO_HARTREE * crate::constants::BOHR_TO_ANGSTROM,
+                cell.given_axis(axis)
             )));
         }
     }
@@ -267,7 +290,7 @@ mod tests {
             let params = crate::params::Pm7Parameters::method("pm7-".parse().unwrap()).unwrap();
             let options = crate::scf::Pm7Options {
                 method: "pm7-".parse().unwrap(),
-                e_tol: 1.0e-12,
+                e_tol: 3.7e-14,
                 ..Default::default()
             };
             let scf = crate::scf::run_pm7(&molecule, &params, &options).unwrap();
@@ -285,7 +308,6 @@ mod tests {
                     false,
                 )
                 .unwrap();
-                let to_au = 1.0 / crate::constants::AU_DIPOLE_TO_DEBYE;
                 for axis in 0..3 {
                     // Operator side: Tr[P D] plus the nuclear term.
                     let mut operator = 0.0;
@@ -299,10 +321,9 @@ mod tests {
                             params.element(atom.z).unwrap().core_charge * atom.position.get(axis);
                     }
                     // Formula side, in e*Bohr.
-                    let mut formula =
-                        split.point_charge.get(axis) * to_au + split.sp_hybrid.get(axis) * to_au;
+                    let mut formula = split.point_charge.get(axis) + split.sp_hybrid.get(axis);
                     if terms == DipoleTerms::Full {
-                        formula += split.pd_hybrid.get(axis) * to_au;
+                        formula += split.pd_hybrid.get(axis);
                     }
                     assert!(
                         (operator - formula).abs() < 1.0e-10,
@@ -316,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_internal_field_converts_volts_per_angstrom_to_ev_per_bohr() {
-        let f = ExternalField::new(1.0, 0.0, 0.0).internal();
+        let f = ExternalField::from_volts_per_angstrom(1.0, 0.0, 0.0).internal();
         // One volt per Ångström acting over one Bohr is `a0` electron-volts.
         assert!((f.x - PM7_A0).abs() < 1.0e-15);
     }

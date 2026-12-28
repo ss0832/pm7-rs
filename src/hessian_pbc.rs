@@ -12,7 +12,7 @@
 //! ```
 //!
 //! the `q = 0` dynamical matrix — the zone-centre force constants. Its three exactly-zero
-//! eigenvalues are the acoustic modes, and [`acoustic_residual`] measures how well that holds.
+//! eigenvalues are the acoustic modes, and [`ForceConstants::acoustic_residual`] measures how well that holds.
 //! Running the same calculation on an `n₁×n₂×n₃` supercell resolves `Φ(0A, TB)` for every `T`
 //! inside it, and hence `D(q)` at every `q` commensurate with that supercell — see
 //! [`ForceConstants`].
@@ -42,7 +42,7 @@ use crate::error::Result;
 use crate::linalg::Matrix;
 use crate::math::Vec3;
 use crate::params::Pm7Parameters;
-use crate::pbc::{PairList, PbcMode, PbcOptions};
+use crate::pbc::{PbcMode, PbcOptions};
 use crate::scf::{Pm7Options, Pm7Result};
 use crate::system::Molecule;
 
@@ -85,12 +85,9 @@ pub fn skeleton_hessian(
     use rayon::prelude::*;
     let nat = molecule.atoms.len();
     let p = density.onsite();
-    let has_any_d = molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = params.uses_d_kernel(molecule);
     let subtract_monopole = pbc.mode == PbcMode::Ewald;
-    let list = PairList::cached(molecule, pbc.short_range_cutoff);
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, pbc.short_range_cutoff)?;
 
     let blocks: Result<Vec<(usize, usize, [[f64; 3]; 3], f64)>> = list
         .pairs
@@ -116,7 +113,7 @@ pub fn skeleton_hessian(
             let (te, s) = if far {
                 (
                     crate::integrals::point_charge_pair_dual2(ea, eb, d),
-                    [[Dual2::constant(0.0); 9]; 9],
+                    crate::pbc::reach::far_overlap_dual2(ea, eb, d)?,
                 )
             } else {
                 let (te, s, _) = crate::hessian::pair_dual2_at(ea, eb, d, has_any_d)?;
@@ -186,19 +183,22 @@ pub fn skeleton_hessian(
                     -(pop_a * pop_b + exch_mono) + eb.core_charge * pop_a + ea.core_charge * pop_b;
                 epair = epair + r.recip() * (c * crate::constants::PM7_EV);
             }
-            // Core–core repulsion, with its own monopole removed in Ewald mode.
-            epair = epair
-                + crate::repulsion::pair_core_energy_scalar::<Dual2>(
-                    ea,
-                    eb,
-                    molecule.atoms[a].z,
-                    molecule.atoms[b].z,
-                    r,
-                    params,
-                );
-            if subtract_monopole {
-                let zz = ea.core_charge * eb.core_charge * crate::constants::PM7_EV;
-                epair = epair - r.recip() * zz;
+            // Core–core repulsion, with its own monopole removed in Ewald mode, over the pairs
+            // the energy sums it over: a pair past `short_range_cutoff` is here for its overlap.
+            if pair.r <= pbc.short_range_cutoff {
+                epair = epair
+                    + crate::repulsion::pair_core_energy_scalar::<Dual2>(
+                        ea,
+                        eb,
+                        molecule.atoms[a].z,
+                        molecule.atoms[b].z,
+                        r,
+                        params,
+                    );
+                if subtract_monopole {
+                    let zz = ea.core_charge * eb.core_charge * crate::constants::PM7_EV;
+                    epair = epair - r.recip() * zz;
+                }
             }
             Ok((a, b, epair.h, pair.weight))
         })
@@ -346,12 +346,9 @@ pub(crate) fn derivative_fock(
 ) -> Result<Vec<Matrix>> {
     let nat = molecule.atoms.len();
     let nao = basis.nao;
-    let has_any_d = molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = params.uses_d_kernel(molecule);
     let subtract_monopole = pbc.mode == PbcMode::Ewald;
-    let list = PairList::cached(molecule, pbc.short_range_cutoff);
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, pbc.short_range_cutoff)?;
     let mut out: Vec<Matrix> = (0..3 * nat).map(|_| Matrix::zeros(nao, nao)).collect();
 
     for pair in &list.pairs {
@@ -372,7 +369,7 @@ pub(crate) fn derivative_fock(
         let (te, s) = if pair.r > crate::pbc::FEATHER_RANGE_BOHR {
             (
                 crate::integrals::point_charge_pair_dual(ea, eb, d),
-                [[crate::dual::Dual::constant(0.0); 9]; 9],
+                crate::pbc::reach::far_overlap_dual(ea, eb, d)?,
             )
         } else {
             crate::gradient::pair_dual(ea, eb, Vec3::zero(), d, has_any_d)?
@@ -552,6 +549,37 @@ pub struct PhononModes {
     pub cartesian_modes: crate::cmatrix::CMatrix,
 }
 
+/// `1/√(m_A m_B)` in atomic units, from masses in amu.
+fn inverse_mass(a: f64, b: f64) -> f64 {
+    1.0 / ((a * b).sqrt() * crate::constants::AMU_TO_ELECTRON_MASS)
+}
+
+/// Force constants in Hartree/Bohr² to a dynamical matrix in atomic units, Hartree/(Bohr²·mₑ).
+pub(crate) fn mass_weighted(
+    force_constants: &crate::cmatrix::CMatrix,
+    masses: &[f64],
+) -> crate::cmatrix::CMatrix {
+    let n = force_constants.n;
+    let mut out = crate::cmatrix::CMatrix::zeros(n);
+    for i in 0..n {
+        for j in 0..n {
+            let w = inverse_mass(masses[i / 3], masses[j / 3]);
+            let (re, im) = force_constants.get(i, j);
+            out.set(i, j, re * w, im * w);
+        }
+    }
+    out
+}
+
+/// The frequencies of a mass-weighted dynamical matrix in cm⁻¹, ascending, negative for imaginary.
+pub(crate) fn frequencies_of(d: &crate::cmatrix::CMatrix) -> Result<Vec<f64>> {
+    let (eigenvalues, _) = d.hermitian_eigen()?;
+    Ok(eigenvalues
+        .into_iter()
+        .map(crate::hessian::frequency_of)
+        .collect())
+}
+
 /// Diagonalize a mass-weighted dynamical matrix into [`PhononModes`].
 ///
 /// Shared by both phonon routes so that "the frequencies" and "the modes" cannot come from two
@@ -561,14 +589,7 @@ pub(crate) fn phonon_modes(d: &crate::cmatrix::CMatrix, masses: &[f64]) -> Resul
     let (eigenvalues, eigenvectors) = d.hermitian_eigen()?;
     let frequencies_cm = eigenvalues
         .into_iter()
-        .map(|lambda| {
-            let w = lambda.abs().sqrt() * crate::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM;
-            if lambda < 0.0 {
-                -w
-            } else {
-                w
-            }
-        })
+        .map(crate::hessian::frequency_of)
         .collect();
 
     // `m^{-1/2} e`, renormalized per column. The mass-weighted eigenvector is unit length and its
@@ -608,7 +629,7 @@ pub struct ForceConstants {
     pub cell: crate::cell::Cell,
     /// Translations, closed under negation.
     pub translations: Vec<[i32; 3]>,
-    /// `blocks[t]` is the `3N × 3N` matrix `Φ(0A, TB)` in eV/Bohr².
+    /// `blocks[t]` is the `3N × 3N` matrix `Φ(0A, TB)` in Hartree/Bohr².
     pub blocks: Vec<Matrix>,
     /// Atomic masses in amu, in atom order.
     pub masses: Vec<f64>,
@@ -617,6 +638,10 @@ pub struct ForceConstants {
     /// axis, and an interpolated `q` is otherwise indistinguishable from an exact one.
     pub supercell: [usize; 3],
 }
+
+/// How far from a whole number a wavevector times a division of the supercell may be and count as one: a third
+/// typed with five digits is a third.
+const COMMENSURATE: f64 = 2.0e-5;
 
 impl ForceConstants {
     /// `Σ_T Φ(0A, TB)`, the `q = 0` dynamical matrix before mass weighting.
@@ -630,7 +655,7 @@ impl ForceConstants {
         m
     }
 
-    /// How badly the acoustic sum rule `Σ_{T,B} Φ(0A, TB) = 0` is violated, in eV/Bohr².
+    /// How badly the acoustic sum rule `Σ_{T,B} Φ(0A, TB) = 0` is violated, in Hartree/Bohr².
     ///
     /// It follows exactly from every term depending only on displacement *differences*, so a
     /// non-zero value is numerical, not physical: it measures truncated image sums and SCF
@@ -704,8 +729,8 @@ impl ForceConstants {
         }
     }
 
-    /// Mass-weighted dynamical matrix `D(q) = Σ_T Φ(0A,TB) e^{i q·T} / √(m_A m_B)`, in
-    /// eV/(Å²·amu) — the same units [`crate::hessian::VibrationalModes::eigenvalues`] uses, so a
+    /// Mass-weighted dynamical matrix `D(q) = Σ_T Φ(0A,TB) e^{i q·T} / √(m_A m_B)`, in atomic
+    /// units, Hartree/(Bohr²·mₑ) — the same units [`crate::hessian::VibrationalModes::eigenvalues`] uses, so a
     /// Γ-point phonon and a molecular vibration are directly comparable numbers.
     ///
     /// `q` is in **fractional** reciprocal coordinates, so `q = (0.5, 0, 0)` is the zone boundary
@@ -718,30 +743,28 @@ impl ForceConstants {
     /// else this is a Fourier interpolation between those points, and [`Self::is_commensurate`]
     /// says which case a given `q` is.
     ///
-    /// Two things bound the interpolation, and the second is the one that surprises:
+    /// The interpolation places each force constant at the nearest image of the pair of atoms it
+    /// joins, equally shared where several are equally near, so it has the symmetry of the crystal
+    /// and does not depend on which cell an atom is listed in. What bounds it is that the force
+    /// constants must have decayed inside the supercell: a supercell gives their sum over all images,
+    /// and near its boundary the images it lumps together are not negligible.
     ///
-    /// 1. the force constants must have decayed inside the supercell; and
-    /// 2. at a zone-boundary translation the supercell **cannot distinguish `+T` from `−T`**. The
-    ///    folding and the `Φ(−T) = Φ(T)ᵀ` averaging below keep the symmetric part and discard the
-    ///    antisymmetric one. That is exact at every commensurate `q`, where `e^{iq·T} = ±1` is
-    ///    real and only the symmetric part is observable — and it is an assumption elsewhere,
-    ///    which no tighter SCF and no larger cutoff repairs.
-    ///
-    /// Measured on diamond with a 2×2×2 supercell at `q = (¼,0,0)`: the flat TA branch interpolates
-    /// to 372.5 cm⁻¹ against DFPT's 377.3, while the dispersive LA branch gives 798.5 against 670.0
-    /// — 19 % on a number printed with the same authority as an exact one. Hence the warning.
+    /// Measured on diamond with a 2×2×2 supercell at `q = (¼,0,0)`: the TA branch interpolates to
+    /// 356.6 cm⁻¹ against 376.9 from perturbation theory on the same sampling, and the dispersive LA
+    /// branch to 705.8 against 670.0 — 5 % on a number printed with the same authority as an exact
+    /// one. Hence the warning.
     pub fn dynamical_matrix(&self, q_frac: [f64; 3]) -> crate::cmatrix::CMatrix {
         self.warn_if_incommensurate(q_frac);
         let n = self.blocks[0].rows;
-        let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
         let mut d = crate::cmatrix::CMatrix::zeros(n);
         for (block, t) in self.blocks.iter().zip(&self.translations) {
-            let phase = std::f64::consts::TAU
-                * (q_frac[0] * t[0] as f64 + q_frac[1] * t[1] as f64 + q_frac[2] * t[2] as f64);
+            let turns = q_frac[0] * t[0] as f64 + q_frac[1] * t[1] as f64 + q_frac[2] * t[2] as f64;
+            // Whole turns taken off first, so that a reciprocal-lattice vector gives exactly 1.
+            let phase = std::f64::consts::TAU * (turns - turns.round());
             let (c, s) = (phase.cos(), phase.sin());
             for i in 0..n {
                 for j in 0..n {
-                    let w = a0_sq / (self.masses[i / 3] * self.masses[j / 3]).sqrt();
+                    let w = inverse_mass(self.masses[i / 3], self.masses[j / 3]);
                     let v = block[(i, j)] * w;
                     let (re, im) = d.get(i, j);
                     d.set(i, j, re + v * c, im + v * s);
@@ -758,7 +781,7 @@ impl ForceConstants {
     pub fn is_commensurate(&self, q_frac: [f64; 3]) -> bool {
         (0..self.cell.dim()).all(|k| {
             let x = q_frac[k] * self.supercell[k] as f64;
-            (x - x.round()).abs() <= 1.0e-9
+            (x - x.round()).abs() <= COMMENSURATE
         })
     }
 
@@ -770,39 +793,25 @@ impl ForceConstants {
         // The smallest supercell that would hold this q exactly, per axis: the denominator of the
         // fraction, found by walking up rather than by a continued-fraction expansion, since the
         // useful answers are small.
-        let needed: Vec<String> = (0..3)
-            .map(|k| {
-                if k >= self.cell.dim() {
-                    return "1".to_string();
-                }
-                let q = q_frac[k].abs();
-                for n in 1..=64_usize {
-                    let x = q * n as f64;
-                    if (x - x.round()).abs() <= 1.0e-9 {
-                        return n.to_string();
-                    }
-                }
-                ">64".to_string()
+        let needed = [0, 1, 2].map(|k| {
+            (1..=64_usize).find(|n| {
+                let x = q_frac[k].abs() * *n as f64;
+                k >= self.cell.dim() || (x - x.round()).abs() <= COMMENSURATE
             })
-            .collect();
+        });
+        let needed = self
+            .cell
+            .as_given(needed)
+            .map(|n| n.map_or(">64".to_string(), |n| n.to_string()));
+        let q = self.cell.as_given(q_frac);
+        let held = self.cell.as_given(self.supercell);
         eprintln!(
             "pm7-rs: q = ({:.6}, {:.6}, {:.6}) is not commensurate with the {}x{}x{} \
              force-constant supercell, so D(q) here is a Fourier interpolation between the \
-             wavevectors the supercell does hold, not an evaluation at this one. Two things limit \
-             it: the force constants must have decayed inside the supercell, and at a \
-             zone-boundary translation the supercell cannot distinguish +T from -T, so the \
-             antisymmetric part of that block is discarded -- an error that does not shrink with a \
-             tighter SCF. Use --supercell {} {} {}, a commensurate q, or `dfpt`, which needs no \
+             wavevectors the supercell does hold, not an evaluation at this one. It is as good as \
+             the force constants have decayed inside the supercell. Use --supercell {} {} {}, a commensurate q, or `dfpt`, which needs no \
              supercell. Set PM7_QUIET to silence this.",
-            q_frac[0],
-            q_frac[1],
-            q_frac[2],
-            self.supercell[0],
-            self.supercell[1],
-            self.supercell[2],
-            needed[0],
-            needed[1],
-            needed[2],
+            q[0], q[1], q[2], held[0], held[1], held[2], needed[0], needed[1], needed[2],
         );
     }
 
@@ -819,10 +828,11 @@ impl ForceConstants {
     /// displace a structure along a mode, no way to assign a symmetry label. They are the same
     /// diagonalization; the caller simply gets both halves of it.
     pub fn modes(&self, q_frac: [f64; 3]) -> Result<PhononModes> {
+        crate::dfpt::first_zone(q_frac, &self.cell)?;
         phonon_modes(&self.dynamical_matrix(q_frac), &self.masses)
     }
 
-    /// `Σ_T Φ(0A,TB) + Φ^NA(q_hat)` at the zone centre, in eV/Bohr², **before** mass weighting.
+    /// `Σ_T Φ(0A,TB) + Φ^NA(q_hat)` at the zone centre, in Hartree/Bohr², **before** mass weighting.
     ///
     /// The supercell twin of [`crate::dfpt::DfptResult::force_constants_with_lo_to`], so a caller
     /// can apply the same LO–TO correction to either phonon route. Convention C-7 throughout, and
@@ -859,28 +869,7 @@ impl ForceConstants {
         q_hat: [f64; 3],
     ) -> Result<Vec<f64>> {
         let phi = self.gamma_with_lo_to(na, q_hat)?;
-        let n = phi.n;
-        let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
-        let mut d = crate::cmatrix::CMatrix::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                let w = a0_sq / (self.masses[i / 3] * self.masses[j / 3]).sqrt();
-                let (re, im) = phi.get(i, j);
-                d.set(i, j, re * w, im * w);
-            }
-        }
-        let (eigenvalues, _) = d.hermitian_eigen()?;
-        Ok(eigenvalues
-            .into_iter()
-            .map(|lambda| {
-                let w = lambda.abs().sqrt() * crate::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM;
-                if lambda < 0.0 {
-                    -w
-                } else {
-                    w
-                }
-            })
-            .collect())
+        frequencies_of(&mass_weighted(&phi, &self.masses))
     }
 }
 
@@ -897,13 +886,12 @@ impl ForceConstants {
 /// The supercell *is* the Brillouin-zone sampling, so a k mesh asked for alongside it is not
 /// coarsened — it is replaced. Say so, rather than quietly computing something else.
 ///
-/// A warning and not a refusal, for the reason `warn_if_q_outruns_the_mesh` gives
-/// (`src/dfpt.rs`): a deliberately coarse survey is a legitimate thing to run, and there is no
+/// A warning and not a refusal: a deliberately coarse survey is a legitimate thing to run, and there is no
 /// threshold at which the answer stops being useful. `PM7_QUIET` silences it.
 fn warn_if_the_supercell_replaces_the_mesh(
     options: &Pm7Options,
     supercell: [usize; 3],
-    dim: usize,
+    cell: &crate::cell::Cell,
 ) {
     if std::env::var_os("PM7_QUIET").is_some() {
         return;
@@ -913,20 +901,36 @@ fn warn_if_the_supercell_replaces_the_mesh(
     };
     let asked = pbc.kmesh.divisions();
     // Only the periodic axes carry a mesh; the rest are 1 by construction.
-    let short: Vec<usize> = (0..dim).filter(|&k| asked[k] > supercell[k]).collect();
+    let short: Vec<usize> = (0..cell.dim())
+        .filter(|&k| asked[k] > supercell[k])
+        .map(|k| cell.given_axis(k))
+        .collect();
+    // Γ of the supercell is a mesh with a point at Γ.
+    let off_centre = (0..cell.dim()).any(|k| {
+        let steps = pbc.kmesh.point_along(k, 0) * asked[k] as f64;
+        (steps - steps.round()).abs() > 1.0e-9
+    });
+    if off_centre {
+        let [a, b, c] = cell.as_given(supercell);
+        eprintln!(
+            "pm7-rs: the k mesh in the options is shifted off the Gamma point, and force constants from a \
+             supercell are those of its Gamma point, which is the {a}x{b}x{c} mesh without a shift. That \
+             is what was computed. Use `dynamical_matrix_dfpt` to get the mesh you asked for. Set \
+             PM7_QUIET to silence this."
+        );
+    }
     if short.is_empty() {
         return;
     }
-    let needed: Vec<String> = (0..3)
-        .map(|k| asked[k].max(supercell[k]).to_string())
-        .collect();
+    let asked = cell.as_given(asked);
+    let supercell = cell.as_given(supercell);
+    let needed = [0, 1, 2].map(|k| asked[k].max(supercell[k]));
     eprintln!(
-        "pm7-rs: --kpoints {} {} {} is finer than the {}x{}x{} force-constant supercell on \
-         axis {:?}, and the supercell wins. A supercell's Gamma point *is* the cell's \
-         n1xn2xn3 mesh, so the two cannot both apply, and the analytic periodic Hessian this \
-         path uses is only defined at a Gamma mesh. What was computed is the {}x{}x{} sampling. \
-         Use --supercell {} {} {} to get the mesh you asked for, or `dfpt`, which needs no \
-         supercell. Set PM7_QUIET to silence this.",
+        "pm7-rs: the {}x{}x{} k mesh in the options is finer than the {}x{}x{} force-constant \
+         supercell on axis {:?}, and the supercell wins. A supercell's Gamma point *is* the cell's \
+         n1xn2xn3 mesh, so the two cannot both apply. What was computed is the {}x{}x{} sampling. \
+         Use a {}x{}x{} supercell to get the mesh you asked for, or `dynamical_matrix_dfpt`, which \
+         needs no supercell. Set PM7_QUIET to silence this.",
         asked[0],
         asked[1],
         asked[2],
@@ -943,6 +947,27 @@ fn warn_if_the_supercell_replaces_the_mesh(
     );
 }
 
+/// `options` with the k mesh that a `supercell` of force constants samples: `n1 x n2 x n3`.
+///
+/// What belongs beside those force constants, such as the Born charges and the dielectric tensor of the
+/// LO–TO term, has to be computed on this mesh and not on the one `options` came with.
+pub fn supercell_sampling(
+    molecule: &Molecule,
+    options: &Pm7Options,
+    supercell: [usize; 3],
+) -> Pm7Options {
+    let mut pbc = options.pbc_for(molecule).unwrap_or_default();
+    pbc.kmesh = crate::pbc::KMesh::grid(supercell[0], supercell[1], supercell[2]);
+    Pm7Options {
+        pbc: Some(pbc),
+        ..options.clone()
+    }
+}
+
+/// Force constants of the `supercell` repeat of a periodic cell, from its analytic Hessian.
+///
+/// The supercell's Γ point is the cell's `n1 x n2 x n3` mesh, so the supercell sets the sampling and a mesh
+/// in `options` does not.
 pub fn force_constants(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -960,7 +985,22 @@ pub fn force_constants(
             "each supercell division must be at least 1".into(),
         ));
     }
+    // The supercell of an even number of cells has a valid electron count even where the cell has none.
+    let basis = Basis::build(molecule, params)?;
+    crate::scf::electron_counts(molecule, params, options, basis.nao)?;
     let nat = molecule.atoms.len();
+    // Before a list of its cells is made: the number asked for has no bound.
+    let cells =
+        crate::pbc::kpoints::mesh_size(supercell).unwrap_or(crate::pbc::kpoints::MAX_POINTS);
+    let atoms_of_all = nat.saturating_mul(cells);
+    crate::memory::guard(
+        basis.nao.saturating_mul(cells),
+        atoms_of_all.saturating_mul(atoms_of_all) / 2,
+        atoms_of_all,
+        crate::hessian::molecule_has_d(molecule, params),
+        true,
+        options.max_memory_mb,
+    )?;
     let (super_cell, translations) = cell.supercell(supercell)?;
     let mut atoms = Vec::with_capacity(nat * translations.len());
     for t in &translations {
@@ -972,10 +1012,7 @@ pub fn force_constants(
             });
         }
     }
-    let expanded = Molecule::new(atoms)
-        .with_charge(molecule.charge * translations.len() as f64)
-        .with_multiplicity(molecule.multiplicity)
-        .with_cell(super_cell);
+    let expanded = Molecule::new(atoms).with_cell(super_cell);
     // Γ of the supercell is exactly the `n₁×n₂×n₃` mesh of the cell — the identity
     // `tests/pbc_equivalence.rs` pins — so the supercell *is* the Brillouin-zone sampling and the
     // caller's own k mesh cannot also apply. `analytic_hessian_periodic` is only trusted at a Γ
@@ -985,74 +1022,66 @@ pub fn force_constants(
     // Silently substituting it is the problem: `--kpoints 6 6 6 --supercell 2 2 2` computed at
     // 2×2×2 and said nothing, and on diamond that is 1317.9 cm⁻¹ against the 1237.7 the same code
     // gives once the sampling is converged — an 80 cm⁻¹ error that looks like a result.
-    warn_if_the_supercell_replaces_the_mesh(options, supercell, cell.dim());
+    warn_if_the_supercell_replaces_the_mesh(options, supercell, &cell);
     let mut super_options = options.clone();
     super_options.pbc = Some(crate::pbc::PbcOptions {
         kmesh: crate::pbc::KMesh::Gamma,
         ..options.pbc.clone().unwrap_or_default()
     });
-    let scf = crate::scf::run_pm7(&expanded, params, &super_options)?;
-    let full = analytic_hessian_periodic(&expanded, params, &super_options, &scf)?;
+    // Charge and spin are per cell, and the supercell holds that many cells: `N q` electrons
+    // removed, and `N (2S)` unpaired ones — the same state every cell of the mesh is in.
+    super_options.charge = options.charge * translations.len() as f64;
+    super_options.multiplicity = (options.multiplicity.max(1) - 1) * translations.len() + 1;
+    // The supercell's own zone-centre Hessian, by whichever route its ground state calls for: a
+    // closed shell with whole occupations has a Γ-point CPHF of its own, and an open shell or a
+    // smeared metal goes to the perturbation solver, which has both.
+    let full = crate::hessian::analytic_hessian(&expanded, params, &super_options, 0.0)?;
 
     // Slice the supercell Hessian back into per-translation blocks. Supercell atom `i` is
-    // `(translations[i / nat], i % nat)`, so the `(0A, TB)` block is rows `A` of the first
-    // replica against columns `B` of replica `T`.
+    // `(translations[i / nat], i % nat)`, so the `(0A, TB)` element is in the rows of atom `A` of
+    // the first replica and the columns of atom `B` of replica `T`.
     //
-    // The translations then have to be **folded into the symmetric range**, because
-    // `cell.supercell` numbers them `0..n` and that set is not closed under negation. Fourier
-    // transforming `{0, 1, 2}` with phases `e^{iθt}` instead of `{0, 1, −1}` gives a `D(q)` that
-    // is not even Hermitian away from the commensurate points — the n = 3 chain came out with a
-    // hermiticity error of 3.7 and frequencies to match.
+    // `T` is only known up to a supercell translation: what the supercell gives is the sum over all
+    // of them. The one the force constant belongs to is the image of `B` **nearest** to `A`, chosen
+    // for each pair of atoms by its actual distance, and shared equally among images that tie. At
+    // the wavevectors the supercell holds, every choice gives the same phase; between them only this
+    // one gives a `D(q)` that is Hermitian, has the symmetry of the crystal, and does not change when
+    // an atom is listed in a neighbouring cell. Folding by `T` alone, as this did through v0.2.4,
+    // moved interpolated frequencies of diamond by hundreds of cm⁻¹ between `(¼,¼,¼)` and `(¾,¾,¾)`.
+    let mut index_of: std::collections::HashMap<[i32; 3], usize> = std::collections::HashMap::new();
     let mut folded: Vec<([i32; 3], Matrix)> = Vec::new();
-    for (index, shift) in translations.iter().enumerate() {
-        let mut block = Matrix::zeros(3 * nat, 3 * nat);
+    let mut place = |t: [i32; 3]| -> usize {
+        *index_of.entry(t).or_insert_with(|| {
+            folded.push((t, Matrix::zeros(3 * nat, 3 * nat)));
+            folded.len() - 1
+        })
+    };
+    place([0, 0, 0]);
+    let mut writes: Vec<(usize, usize, usize, usize, f64)> = Vec::new();
+    for (replica, shift) in translations.iter().enumerate() {
+        let moved = cell.translation(*shift);
         for a in 0..nat {
             for b in 0..nat {
-                for i in 0..3 {
-                    for j in 0..3 {
-                        block[(3 * a + i, 3 * b + j)] =
-                            full[(3 * a + i, 3 * (index * nat + b) + j)];
-                    }
+                let d = molecule.atoms[b].position + moved - molecule.atoms[a].position;
+                let images = super_cell.nearest_images(d);
+                let share = 1.0 / images.len() as f64;
+                for m in images {
+                    let t: [i32; 3] =
+                        std::array::from_fn(|k| shift[k] + m[k] * supercell[k] as i32);
+                    // Both ends, so that the set is closed under negation even where rounding makes
+                    // the two directions of a tie disagree.
+                    place([-t[0], -t[1], -t[2]]);
+                    writes.push((place(t), a, b, replica, share));
                 }
             }
         }
-        // A direction with `2t = n` folds onto itself: that block stands for both `+t` and `−t`,
-        // so it is split evenly between them. Entering it once would break Hermiticity exactly
-        // as an unfolded list does.
-        let mut base = [0_i32; 3];
-        let mut self_negative = Vec::new();
-        for k in 0..3 {
-            let n = supercell[k] as i32;
-            let i = shift[k];
-            if 2 * i == n && n > 1 {
-                base[k] = i;
-                self_negative.push(k);
-            } else if 2 * i > n {
-                base[k] = i - n;
-            } else {
-                base[k] = i;
-            }
-        }
-        let count = 1_usize << self_negative.len();
-        let weight = 1.0 / count as f64;
-        for mask in 0..count {
-            let mut t = base;
-            for (bit, &k) in self_negative.iter().enumerate() {
-                if mask & (1 << bit) != 0 {
-                    t[k] = -base[k];
-                }
-            }
-            let mut piece = block.clone();
-            for v in piece.as_mut_slice() {
-                *v *= weight;
-            }
-            match folded.iter_mut().find(|(other, _)| *other == t) {
-                Some((_, existing)) => {
-                    for (dst, src) in existing.as_mut_slice().iter_mut().zip(piece.as_slice()) {
-                        *dst += *src;
-                    }
-                }
-                None => folded.push((t, piece)),
+    }
+    for (slot, a, b, replica, share) in writes {
+        let block = &mut folded[slot].1;
+        for i in 0..3 {
+            for j in 0..3 {
+                block[(3 * a + i, 3 * b + j)] +=
+                    share * full[(3 * a + i, 3 * (replica * nat + b) + j)];
             }
         }
     }
@@ -1092,7 +1121,7 @@ pub fn force_constants(
     })
 }
 
-/// Analytic Γ-point (`q = 0`) Hessian of a periodic cell, in eV/Bohr².
+/// Analytic Γ-point (`q = 0`) Hessian of a periodic cell, in Hartree/Bohr².
 pub fn analytic_hessian_periodic(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -1157,7 +1186,7 @@ pub fn analytic_hessian_periodic(
             sym[(i, j)] = 0.5 * (hess[(i, j)] + hess[(j, i)]);
         }
     }
-    Ok(sym)
+    Ok(sym.scaled(crate::constants::EV_TO_HARTREE))
 }
 
 /// The orbital-relaxation (CPHF) half of the Γ-point Hessian, `H_relax[a][b] = 4 G^a : U^b`.
@@ -1209,9 +1238,22 @@ fn relaxation_hessian(
     let p = &scf.density;
     let cv = crate::hessian::submatrix_cols(&scf.mo_coeff, n_occ, nvir);
     let co = crate::hessian::submatrix_cols(&scf.mo_coeff, 0, n_occ);
-    let denom = crate::hessian::ov_denominators(&scf.mo_energies, n_occ, nvir);
+    let denom = crate::hessian::ov_denominators(&scf.mo_energies_ev(), n_occ, nvir);
 
-    let dfock = derivative_fock(molecule, params, basis, p, &scf.charges, pbc)?;
+    let mut dfock = derivative_fock(molecule, params, basis, p, &scf.charges, pbc)?;
+    // An external field puts `−f·R_A` on every orbital of atom A, as in the molecular Hessian. It is
+    // linear in the positions, so this is all of it.
+    if let Some(f) = options.active_field() {
+        let f = f.internal();
+        for ia in 0..nat {
+            for axis in 0..3 {
+                for mu in 0..basis.atom_norb[ia] {
+                    let at = basis.atom_offset[ia] + mu;
+                    dfock[3 * ia + axis][(at, at)] -= f.get(axis);
+                }
+            }
+        }
+    }
     let gov: Vec<Matrix> = dfock
         .iter()
         .map(|f| crate::hessian::project_ov(f, &cv, &co))

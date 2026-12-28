@@ -2,6 +2,11 @@
 //! Integration tests: PM7 heats of formation / charges for small molecules against
 //! published MOPAC PM7 references (baked in as constants).
 
+mod ev_units;
+use ev_units::{
+    analytic_gradient, analytic_hessian, closed_form_gradient, numerical_gradient,
+    numerical_hessian,
+};
 use pm7_rs::optimizer::{optimize, OptOptions};
 use pm7_rs::scf::{run_pm7, Pm7Options};
 use pm7_rs::{Molecule, Pm7Method, Pm7Parameters};
@@ -43,8 +48,6 @@ fn europium_trifluoride_sparkle_matches_mopac() {
 
     // The Sparkle analytic gradient and Hessian must also be correct (the 0-AO atom's +3 core
     // still exerts forces via the electron-core term). Check against finite differences.
-    use pm7_rs::gradient::{closed_form_gradient, numerical_gradient};
-    use pm7_rs::hessian::{analytic_hessian, numerical_hessian};
     let ga = closed_form_gradient(&mol, &p, &o).unwrap();
     let gn = numerical_gradient(&mol, &p, &o, 1.0e-4).unwrap();
     let mut gmax = 0.0_f64;
@@ -173,8 +176,6 @@ fn axis_aligned_bond_derivatives_match_numerical() {
     // collapsed). `rotfix` finite-differences the correct-value f64 integrals for such pairs.
     // Guards that the analytic gradient/Hessian match a clean-step numerical reference for
     // geometries with an on-axis bond — the same accuracy as off-axis.
-    use pm7_rs::gradient::{closed_form_gradient, numerical_gradient};
-    use pm7_rs::hessian::{analytic_hessian, numerical_hessian};
     let p = params();
     let o = Pm7Options::default();
     // (name, xyz): water with O–H1 exactly on +x (sp path); H2S with an S–H exactly on +z (d path).
@@ -227,7 +228,6 @@ fn every_axis_direction_is_guarded_against_the_frame_singularity() {
     //
     // This sweeps all six axis directions for each of the sp and d paths, so a future change to
     // either rotation cannot reintroduce a one-sided guard.
-    use pm7_rs::gradient::{closed_form_gradient, numerical_gradient};
     let p = params();
     let o = Pm7Options::default();
     const AXES: [([f64; 3], &str); 6] = [
@@ -273,7 +273,6 @@ fn correction_terms_have_analytic_hessian() {
     // The post-SCF correction Hessian (PM6-DH dispersion + PM7-HH H–H repulsion) is fully
     // analytic (Dual2, per pair) — see `gradient::add_correction_hessian`. Verify it against a
     // full finite-difference Hessian and confirm the correction actually contributes.
-    use pm7_rs::hessian::{analytic_hessian, numerical_hessian};
     let dimer = "10\nd\nC 0 0 0\nH 0.629 0.629 0.629\nH -0.629 -0.629 0.629\nH -0.629 0.629 -0.629\nH 0.629 -0.629 -0.629\nC 0 0 3.6\nH 0.629 0.629 4.229\nH -0.629 -0.629 4.229\nH -0.629 0.629 2.971\nH 0.629 -0.629 2.971\n";
     let mol = Molecule::from_xyz_str(dimer, 0.0).unwrap();
     let n = 3 * mol.atoms.len();
@@ -346,22 +345,22 @@ fn pm7_methods_match_mopac() {
 }
 
 #[test]
-fn scf_bistable_diatomics_select_mopac_basin() {
-    // BF/AsF/AlN are ionic/covalent SCF-bistable: the SCF has two aufbau-valid solutions and the
-    // initial guess selects the basin. Using MOPAC's exact diagonal guess (`sad_density`,
-    // moldat.F90:731) makes pm7-rs converge to the SAME stationary point as MOPAC. Guards that the
-    // guess keeps selecting MOPAC's basin. MOPAC PM7 `1SCF PRECISE` at these geometries.
+fn scf_bistable_diatomics_select_the_expected_basin() {
+    // Three diatomics with two closed-shell SCF solutions each. Starting from MOPAC's own guess
+    // (`sad_density`, moldat.F90:731) reaches MOPAC's solution of BF and AlN. For AsF, MOPAC stops
+    // at 51.59464, which is a saddle: the orbital Hessian has an eigenvalue of -0.086 eV there. The
+    // default SCF leaves it for the minimum below.
     let p = params();
-    for (name, xyz, mopac) in [
+    for (name, xyz, expected) in [
         ("BF", "2\nbf\nB 0 0 0\nF 1.263 0 0\n", 6.00850),
-        ("AsF", "2\nasf\nAs 0 0 0\nF 1.74 0 0\n", 51.59464),
+        ("AsF", "2\nasf\nAs 0 0 0\nF 1.74 0 0\n", 50.75217),
         ("AlN", "2\naln\nAl 0 0 0\nN 1.79 0 0\n", 179.98769),
     ] {
         let mol = Molecule::from_xyz_str(xyz, 0.0).unwrap();
         let r = run_pm7(&mol, &p, &Pm7Options::default()).unwrap();
         assert!(
-            (r.heat_of_formation_kcal - mopac).abs() < 1.0e-3,
-            "{name} ΔHf {} vs MOPAC {mopac} (SCF selected the wrong basin — guess regression?)",
+            (r.heat_of_formation_kcal - expected).abs() < 1.0e-3,
+            "{name} ΔHf {} vs {expected} (SCF selected the wrong basin — guess regression?)",
             r.heat_of_formation_kcal
         );
     }
@@ -505,7 +504,6 @@ fn water_dimer_hydrogen_bond_matches_mopac() {
 
 #[test]
 fn exchange_cutoff_is_bit_identical_beyond_all_pairs_and_close_when_finite() {
-    use pm7_rs::hessian::analytic_hessian;
     // Two water molecules a few Å apart (has short + medium interatomic distances).
     let mol = Molecule::from_xyz_str(
         "6\nwater dimer\n\
@@ -558,8 +556,6 @@ fn exchange_cutoff_is_bit_identical_beyond_all_pairs_and_close_when_finite() {
 
 #[test]
 fn hbond_derivatives_are_self_consistent() {
-    use pm7_rs::gradient::{analytic_gradient, closed_form_gradient, numerical_gradient};
-    use pm7_rs::hessian::{analytic_hessian, numerical_hessian};
     // Asymmetric dimer: the acceptor's two H's sit at clearly different distances from the
     // bridging donor H, so setup_DH_Plus's distance-sorted reference slots are stable under a
     // finite-difference perturbation (a *symmetric* dimer sits exactly on the slot-swap tie,

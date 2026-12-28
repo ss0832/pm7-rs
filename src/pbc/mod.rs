@@ -9,7 +9,7 @@
 //!
 //! PM7 always runs with MOPAC's `l_feather` switch on, which means every two-centre integral
 //! becomes **exactly** the point-charge value `q_A q_B / r` beyond 7 Å (see
-//! [`crate::integrals::feather_to_point`]). That is not an approximation we impose — it is part
+//! `crate::integrals::feather_to_point`). That is not an approximation we impose — it is part
 //! of the published model. It lets the lattice sum be split with no arbitrary truncation:
 //!
 //! ```text
@@ -27,14 +27,13 @@
 //! uniform neutralizing background is added. See [`ewald`] for the background term and its
 //! stress contribution.
 //!
-//! # [`PbcMode::MopacCluster`] — the compatibility gate
+//! # [`PbcMode::MopacCluster`] — a name, not a mode
 //!
-//! MOPAC's own solid-state path is a *truncated* real-space image sum with two asymmetries that
-//! have to be reproduced exactly to match its published PM7 solid-state heats of formation:
-//! the Coulomb integrals are summed over **all** images while the exchange integrals come from
-//! the **nearest image only** (`solrot.F90:93-102`), and beyond `clower` the integrals become
-//! bare point charges with distances compressed toward `cutofp` by `trunk`. This mode exists to
-//! validate against MOPAC, not to be the default: its absolute energy depends on the truncation.
+//! MOPAC's own solid-state path is a *truncated* real-space image sum: the Coulomb integrals run
+//! over **all** images while the exchange integrals come from the **nearest image only**
+//! (`solrot.F90:93-102`), and beyond `clower` the integrals become bare point charges with
+//! distances compressed toward `cutofp` by `trunk`. It is **not implemented**. The variant exists
+//! so that asking for it is refused by name, before any arithmetic, on every entry point.
 
 pub mod berry;
 pub mod ewald;
@@ -42,6 +41,7 @@ pub mod extent;
 pub mod finite_field;
 pub mod images;
 pub mod kpoints;
+pub mod reach;
 pub mod trunc;
 
 use crate::error::{Pm7Error, Result};
@@ -122,8 +122,8 @@ pub enum PbcMode {
     /// convergent, splitting-parameter independent, and defined for charged cells.
     #[default]
     Ewald,
-    /// MOPAC's truncated image sum (`hcore.F90` `id /= 0`, `solrot.F90`, `trunk`). Reproduces
-    /// MOPAC's solid-state numbers; Γ point only.
+    /// MOPAC's truncated image sum (`hcore.F90` `id /= 0`, `solrot.F90`, `trunk`). **Not
+    /// implemented**: every entry point refuses it.
     MopacCluster,
 }
 
@@ -182,10 +182,13 @@ impl Smearing {
             }
         }
         let w = self.width_ev();
-        if !matches!(self, Smearing::None) && (!w.is_finite() || w <= 0.0) {
-            return Err(Pm7Error::InvalidInput(
-                "smearing width must be finite and positive".into(),
-            ));
+        // Below this a level is full or empty to the last digit whatever its energy, which is
+        // `Smearing::None` with a division by nearly zero in it.
+        if !matches!(self, Smearing::None) && !(1.0e-6..f64::INFINITY).contains(&w) {
+            return Err(Pm7Error::InvalidInput(format!(
+                "smearing width must be finite and at least 1e-6 eV, not {w:e}; use none for whole \
+                 occupations"
+            )));
         }
         Ok(())
     }
@@ -219,8 +222,11 @@ pub struct PbcOptions {
     /// integrals. Must be at least [`FEATHER_RANGE_BOHR`], beyond which the remainder is exactly
     /// zero, so the default carries a margin rather than an approximation.
     pub short_range_cutoff: f64,
-    /// Real-space cutoff for the exchange contribution, which decays with the density matrix
-    /// rather than as `1/r`. This one *is* an approximation and must be converged.
+    /// Read by nothing. The exchange reaches as far as the k mesh does.
+    #[deprecated(
+        since = "1.0.0",
+        note = "the exchange has no cutoff; this is read by nothing"
+    )]
     pub exchange_cutoff: f64,
     /// Real-space cutoff for the pairwise post-SCF corrections (dispersion, PM7-HH). The
     /// dispersion `−C6/R⁶` converges absolutely, so this is a truncation error that shrinks
@@ -239,6 +245,7 @@ pub struct PbcOptions {
 }
 
 impl Default for PbcOptions {
+    #[allow(deprecated)]
     fn default() -> Self {
         let a = crate::constants::ANGSTROM_TO_BOHR;
         Self {
@@ -275,13 +282,13 @@ impl PbcOptions {
         }
     }
 
-    /// MOPAC-compatibility defaults (Γ point, MOPAC's truncated image sum).
+    /// The settings MOPAC's truncated image sum would take. [`PbcMode::MopacCluster`] is refused by
+    /// every entry point, so these cannot be run.
     pub fn mopac_compatible() -> Self {
         Self {
             mode: PbcMode::MopacCluster,
             kmesh: KMesh::Gamma,
             short_range_cutoff: trunc::CUTOFP_BOHR,
-            exchange_cutoff: trunc::CUTOFP_BOHR,
             correction_cutoff: trunc::CUTOFP_BOHR,
             ..Self::default()
         }
@@ -294,15 +301,12 @@ impl PbcOptions {
 
     /// The largest cutoff any term uses — the radius the shared neighbour list must cover.
     pub fn max_cutoff(&self) -> f64 {
-        self.short_range_cutoff
-            .max(self.exchange_cutoff)
-            .max(self.correction_cutoff)
+        self.short_range_cutoff.max(self.correction_cutoff)
     }
 
     pub fn validate(&self) -> Result<()> {
         let cutoffs = [
             ("short_range_cutoff", self.short_range_cutoff),
-            ("exchange_cutoff", self.exchange_cutoff),
             ("correction_cutoff", self.correction_cutoff),
         ];
         for (name, v) in cutoffs {

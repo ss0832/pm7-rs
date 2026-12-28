@@ -18,7 +18,7 @@ fn options(stability: ScfStability) -> Pm7Options {
     Pm7Options {
         stability,
         p_tol: 1.0e-10,
-        e_tol: 1.0e-11,
+        e_tol: 3.7e-13,
         max_scf: 400,
         ..Pm7Options::default()
     }

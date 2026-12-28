@@ -20,8 +20,9 @@ ase = pytest.importorskip("ase")
 from ase import Atoms  # noqa: E402
 from ase.calculators.calculator import Calculator  # noqa: E402
 
-from pm7_rs import native  # noqa: E402
+import angstrom as native  # noqa: E402
 from pm7_rs.ase import PM7  # noqa: E402
+from pm7_rs.constants import DEBYE_TO_E_ANGSTROM  # noqa: E402
 
 BOHR = 1.8897261254578281
 
@@ -256,7 +257,7 @@ def test_the_package_namespace_re_exports_everything_native_has():
         "package concludes the feature is not there."
     )
     for name in native.__all__:
-        assert getattr(pm7_rs, name) is getattr(native, name), f"{name} is a different object"
+        assert getattr(pm7_rs, name) is getattr(pm7_rs.native, name), f"{name} is a different object"
         assert name in pm7_rs.__all__, f"{name} is re-exported but missing from pm7_rs.__all__"
 
 
@@ -332,7 +333,8 @@ def _one_branch_moved(plain, split):
     """Indices where the LO-TO term changed a frequency by more than a wavenumber."""
     plain = np.sort(np.asarray(plain, dtype=float))
     split = np.sort(np.asarray(split, dtype=float))
-    assert np.all(split >= plain - 1e-6), "the LO-TO term must not lower any branch"
+    # 1e-3 cm^-1 is rounding on an acoustic branch, whose frequency is the root of a rounded zero.
+    assert np.all(split >= plain - 1e-3), "the LO-TO term must not lower any branch"
     return np.flatnonzero(np.abs(split - plain) > 1.0)
 
 
@@ -463,14 +465,18 @@ def test_a_k_mesh_reaches_the_frequencies_too():
     assert not np.allclose(ase_side, gamma, atol=1.0), "the k mesh changed nothing"
 
 
-def test_infrared_is_refused_for_a_periodic_cell_rather_than_answered_molecularly():
+def test_the_dipole_derivatives_of_a_crystal_are_its_born_charges():
     numbers, positions, cell = diamond_cell()
+    numbers = [5, 7]
     atoms = Atoms(numbers=numbers, positions=positions, cell=cell, pbc=True)
-    atoms.calc = PM7()
-    with pytest.raises(NotImplementedError, match="molecular"):
-        atoms.calc.get_ir_intensities()
-    with pytest.raises(NotImplementedError, match="molecular"):
-        atoms.calc.get_dipole_derivatives()
+    atoms.calc = PM7(kpts=(3, 3, 3))
+    born = native.born_charges(numbers, positions, cell, kpoints=(3, 3, 3))["born_charges"]
+    born = np.asarray(born)
+    # (atom, field, displacement) in e, against (field, 3N) in Debye/Angstrom.
+    expected = np.concatenate(list(born), axis=1) / DEBYE_TO_E_ANGSTROM
+    found = atoms.calc.get_dipole_derivatives()
+    assert np.abs(found - expected).max() < 1e-4 * np.abs(expected).max()
+    assert max(atoms.calc.get_ir_intensities()) > 1.0
 
 
 def test_the_periodic_hessian_reaches_native_and_ase():

@@ -52,7 +52,7 @@ fn hf_chain() -> Molecule {
 
 fn tight() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 800,
         ..Default::default()
@@ -178,7 +178,7 @@ fn kmesh_orbitals_are_a_real_eigenpair_at_gamma() {
         assert_eq!(out.mo_energies.len(), reference.len(), "{label}");
         for (i, (ours, theirs)) in out.mo_energies.iter().zip(reference).enumerate() {
             assert!(
-                (ours - theirs).abs() < 1.0e-8,
+                (ours - theirs).abs() < 1.0e-8 * pm7_rs::constants::EV_TO_HARTREE,
                 "{label} band {i}: reported {ours} but the converged Fock at Gamma gives {theirs}"
             );
         }

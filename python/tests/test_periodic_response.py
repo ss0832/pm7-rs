@@ -14,7 +14,7 @@ import math
 import numpy as np
 import pytest
 
-from pm7_rs import native
+import angstrom as native
 
 BOHR = 1.8897261254578281
 

@@ -114,8 +114,8 @@ fn nested_loop(molecule: &Molecule, cutoff: f64) -> usize {
     let mut count = 0;
     for a in 0..n {
         let pa = molecule.atoms[a].position;
-        for b in a..n {
-            let pb = molecule.atoms[b].position;
+        for (b, other) in molecule.atoms.iter().enumerate().skip(a) {
+            let pb = other.position;
             let _ = cell.minimum_image(pb - pa);
             for &t in &images {
                 if a == b && !positive(t) {

@@ -14,23 +14,17 @@ represent, so a smooth dispersion would need a large repeat of an already ten-at
 solves the response at each `q` directly, exactly, with no commensurability condition — which is
 what makes a band *path* affordable here at all.
 
-**But "no commensurability condition" is about the supercell, not about the k mesh**, and mistaking
-one for the other is how the first version of this plot came out wrong. The response couples `k`
-with `k + q`, so the *ground-state* sampling still limits which wavevectors mean anything: at a
-2×2×2 mesh the acoustic branches came back **imaginary** away from the high-symmetry points, down
-to −73 cm⁻¹, and reading that as a structural instability would have been reading the sampling.
-Refining the mesh under the softest wavevectors settles it — the dip shrinks monotonically and is
-on its way to zero:
+**The k mesh still samples the ground state**, at every wavevector alike. Two divisions are nearly enough here. The softest
+mode, in cm⁻¹, each at the lattice constant relaxed on its own mesh (5.9228 and 5.9262 A):
 
-    wavevector          2x2x2    3x3x3    4x4x4
-    just off Gamma     -72.64   -37.44   -22.55
-    Gamma               -0.00    -0.00    -0.00
-    just off R         -69.35   -22.53   -15.31
+    wavevector          2x2x2    3x3x3
+    X                    30.2     31.5
+    M                    24.2     25.7
+    R                     1.6      1.7
+    1/12 of G-M           1.1      1.6
 
-Every *high-symmetry* point was stable at every mesh, which is the tell: a real soft mode is
-usually softest at a zone point, where it would give an ordered lower-symmetry structure, and it
-does not care how finely the ground state is sampled. So the default here is `--mesh 3`, and the
-plot says what the residual softness is rather than dressing it up as physics.
+Nothing on the path is imaginary. Before 1.0.0 the acoustic branches came out so between the points of the mesh, down to
+-72 cm⁻¹ on 2x2x2 and less on finer ones, for an error in the exchange and not for the structure.
 
 The material is famous for strong negative thermal expansion, whose usual signature is low-lying
 transverse modes. Whether PM7 reproduces that is not asserted here; the plot is the measurement,
@@ -59,6 +53,7 @@ except ImportError:  # pragma: no cover
     sys.exit("this script needs ASE: python -m pip install ase")
 
 import pm7_rs.native as native
+from pm7_rs.constants import ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM
 
 A = 5.9227  # Angstrom, cubic P-43m
 
@@ -88,8 +83,8 @@ def build():
                     cellpar=[A, A, A, 90, 90, 90], primitive_cell=True)
     return (
         atoms.get_atomic_numbers().tolist(),
-        atoms.get_positions().tolist(),
-        atoms.get_cell()[:].tolist(),
+        atoms.get_positions() * ANGSTROM_TO_BOHR,
+        atoms.get_cell()[:] * ANGSTROM_TO_BOHR,
         atoms,
     )
 
@@ -119,10 +114,7 @@ def main() -> int:
     parser.add_argument("--points", type=int, default=12,
                         help="q points per path segment (default 12)")
     parser.add_argument("--mesh", type=int, default=3,
-                        help="Monkhorst-Pack divisions for the ground state (default 3). The "
-                             "acoustic branches away from the high-symmetry points are limited by "
-                             "this, not by the response: at 2 they come back imaginary to "
-                             "-73 cm^-1, at 3 to -37, at 4 to -23")
+                        help="Monkhorst-Pack divisions for the ground state (default 3)")
     parser.add_argument("--out", default="zncn2_phonons.png")
     parser.add_argument("--relax", action="store_true",
                         help="relax the atoms and the lattice first (recommended: the "
@@ -141,8 +133,8 @@ def main() -> int:
         started = time.time()
         opt = native.optimize(numbers, positions, cell=cell, kpoints=(args.mesh,) * 3,
                               relax_cell=True, scf_tolerance=1e-9, max_iter=60)
-        positions, cell = opt["positions_angstrom"], opt["cell_angstrom"]
-        lattice = float(np.linalg.norm(cell[0]))
+        positions, cell = opt["positions_bohr"], opt["cell_bohr"]
+        lattice = float(np.linalg.norm(cell[0])) * BOHR_TO_ANGSTROM
         print(f"relaxed in {opt['iterations']} steps ({time.time() - started:.0f}s), "
               f"converged={opt['converged']}: a = {lattice:.4f} A "
               f"({100 * (lattice - A) / A:+.2f} % from experiment)")
@@ -177,21 +169,18 @@ def main() -> int:
 
     gamma = bands[0]
     print(f"\nzone centre: {len(gamma)} branches")
-    print(f"  three closest to zero: {[round(f, 4) for f in sorted(gamma, key=abs)[:3]]}")
+    print(f"  three closest to zero: {[round(float(f), 4) for f in sorted(gamma, key=abs)[:3]]}")
     print(f"  highest: {gamma[-1]:.1f} cm^-1 (the C-N stretch)")
     lowest = bands.min()
     if lowest < -1.0:
         at = np.unravel_index(bands.argmin(), bands.shape)[0]
         q = qs[at]
         print(f"  lowest anywhere on the path: {lowest:.1f} cm^-1 at "
-              f"q = ({q[0]:.3f}, {q[1]:.3f}, {q[2]:.3f}) — the acoustic branches are still limited "
-              f"by the {args.mesh}x{args.mesh}x{args.mesh} mesh, not by the structure; refine it "
-              f"and this shrinks (see the module docstring)")
+              f"q = ({q[0]:.3f}, {q[1]:.3f}, {q[2]:.3f}): this structure is not stable against that wave")
 
     # **A broken y axis, because the spectrum has a hole in it.** The C-N stretch sits near
     # 2370 cm^-1 and everything else below 600, so a single axis spends two thirds of its height
-    # on empty space and compresses the part with all the structure in it — including the soft
-    # branch that goes imaginary, which is the feature worth seeing.
+    # on empty space and compresses the part with all the structure in it.
     top = float(bands.max())
     fig, (upper, lower) = plt.subplots(
         2, 1, figsize=(9.0, 6.4), dpi=160, sharex=True,
@@ -241,18 +230,10 @@ def main() -> int:
         f"{args.mesh}×{args.mesh}×{args.mesh} mesh",
         fontsize=11, pad=12,
     )
-    # The residual dip is the ground-state sampling, and saying so is the whole point of the
-    # annotation: an earlier version of this plot called it a saddle point, which was reading the
-    # mesh as physics. Zone-centre and zone-boundary points are stable at every mesh; the dip
-    # between them halves with each refinement.
     if lowest < -1.0:
         lower.text(
-            0.014, 0.045,
-            f"acoustic branches dip to {lowest:.0f} cm$^{{-1}}$ between the high-symmetry points.\n"
-            f"That is the {args.mesh}×{args.mesh}×{args.mesh} ground-state mesh, not an "
-            f"instability: it halves with each refinement.",
-            transform=lower.transAxes, fontsize=8.5, color=soft, linespacing=1.5,
-            va="bottom",
+            0.014, 0.045, f"lowest: {lowest:.0f} cm$^{{-1}}$ (imaginary)",
+            transform=lower.transAxes, fontsize=8.5, color=soft, va="bottom",
             bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=2.0),
         )
     upper.text(0.012, 0.12, "C≡N stretch", transform=upper.transAxes,

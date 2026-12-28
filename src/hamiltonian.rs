@@ -12,8 +12,7 @@ use crate::error::Result;
 use crate::integrals::{pair_two_electron, PairTwoElec};
 use crate::linalg::Matrix;
 use crate::mndod_twocenter::pair_two_electron_d_g;
-use crate::overlap::diatom_overlap;
-use crate::overlap_d::diat_overlap;
+use crate::overlap_d::pair_overlap;
 use crate::params::Pm7Parameters;
 use crate::system::Molecule;
 
@@ -73,6 +72,66 @@ pub struct BvkExchange {
     pub translations: Vec<[i32; 3]>,
     /// `values[t][a][b]`, in eV per unit charge².
     pub values: Vec<Vec<Vec<f64>>>,
+    /// `images[t][a * n_atoms + b]`: the translations at which this class's exchange between atom
+    /// `a` and atom `b` is written into `F(T)`, with their shares. See [`bvk_images`].
+    pub images: Vec<Vec<Vec<([i32; 3], f64)>>>,
+}
+
+/// How much further than the nearest image another one may be and still take a share, in Bohr.
+pub(crate) const IMAGE_SHARE_WIDTH: f64 = 1.0;
+
+/// Where each residue class puts its exchange block, for every atom pair:
+/// `images[class][a * n_atoms + b]`.
+///
+/// A class stands for the translations `T + n·a`, and on the k mesh `e^{ik·T}` is the same for all
+/// of them, so the total energy, the density and everything else read on the mesh cannot tell them
+/// apart. Away from it — a band path, the `k + q` of a phonon, the `[H, r]` of a field, the strings
+/// of a Berry phase — `F(k) = Σ_T F(T) e^{ik·T}` depends on which one is used. The one the exchange
+/// belongs to is the image of `b` that is **nearest** to `a`; where several are equally near (the
+/// zone-boundary classes of an even mesh) each takes the same share. An image up to
+/// `IMAGE_SHARE_WIDTH` further away takes a share that falls smoothly to zero, so that moving an
+/// atom off such a boundary does not make `F(k)` jump — the Berry-phase derivatives are taken across
+/// exactly those configurations. The shares of a class sum to one.
+///
+/// Choosing by `T` alone, as this did through v0.2.4, made the answer depend on how the crystal was
+/// written down: listing one atom in the next cell moved off-mesh bands by up to several eV, and an
+/// even mesh wrote class `n/2` at `+n/2` only, so `F(k)` was not Hermitian.
+pub fn bvk_images(
+    cell: &crate::cell::Cell,
+    positions: &[crate::math::Vec3],
+    n: [usize; 3],
+) -> Result<Vec<Vec<Vec<([i32; 3], f64)>>>> {
+    let (super_cell, _) = cell.supercell(n)?;
+    Ok(bvk_representatives(n)
+        .into_iter()
+        .map(|t| {
+            let shift = cell.translation(t);
+            let mut pairs = Vec::with_capacity(positions.len() * positions.len());
+            for a in positions {
+                for b in positions {
+                    let near = super_cell.images_within(*b + shift - *a, IMAGE_SHARE_WIDTH);
+                    let share = |excess: f64| {
+                        let x = 1.0 - excess / IMAGE_SHARE_WIDTH;
+                        x * x * (3.0 - 2.0 * x)
+                    };
+                    let total: f64 = near.iter().map(|(_, e)| share(*e)).sum();
+                    pairs.push(
+                        near.into_iter()
+                            .map(|(m, excess)| {
+                                let image = [
+                                    t[0] + m[0] * n[0] as i32,
+                                    t[1] + m[1] * n[1] as i32,
+                                    t[2] + m[2] * n[2] as i32,
+                                ];
+                                (image, share(excess) / total)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            pairs
+        })
+        .collect())
 }
 
 /// The exchange lattice sum uses `M_AB − M_self` rather than `M_AB`.
@@ -144,33 +203,43 @@ pub struct CoreHamiltonian {
 /// Representative translations of the residue classes of a cell inside its `n₁×n₂×n₃` Born–von
 /// Kármán supercell, folded into the symmetric range so the set is closed under negation.
 pub fn bvk_representatives(n: [usize; 3]) -> Vec<[i32; 3]> {
-    let fold = |i: usize, m: usize| -> i32 {
-        let m = m as i32;
-        let i = i as i32;
-        if 2 * i > m {
-            i - m
-        } else {
-            i
-        }
-    };
     let mut out = Vec::with_capacity(n[0] * n[1] * n[2]);
     for i in 0..n[0] {
         for j in 0..n[1] {
             for k in 0..n[2] {
-                out.push([fold(i, n[0]), fold(j, n[1]), fold(k, n[2])]);
+                out.push([
+                    symmetric_residue(i, n[0]),
+                    symmetric_residue(j, n[1]),
+                    symmetric_residue(k, n[2]),
+                ]);
             }
         }
     }
     out
 }
 
+/// The residue class `i` of `m` as a number from the range symmetric about zero, `−m/2 < r ≤ m/2`.
+pub(crate) fn symmetric_residue(i: usize, m: usize) -> i32 {
+    let (i, m) = (i as i32, m as i32);
+    if 2 * i > m {
+        i - m
+    } else {
+        i
+    }
+}
+
+/// The residue class of `x` modulo `m`, from 0 to `m − 1`.
+pub(crate) fn residue(x: i32, m: usize) -> usize {
+    x.rem_euclid(m as i32) as usize
+}
+
 /// Which residue class a translation belongs to, as an index into [`bvk_representatives`].
 pub fn bvk_class(t: [i32; 3], n: [usize; 3]) -> usize {
-    let wrap = |x: i32, m: usize| -> usize {
-        let m = m as i32;
-        (((x % m) + m) % m) as usize
-    };
-    let (i, j, k) = (wrap(t[0], n[0]), wrap(t[1], n[1]), wrap(t[2], n[2]));
+    let (i, j, k) = (
+        residue(t[0], n[0]),
+        residue(t[1], n[1]),
+        residue(t[2], n[2]),
+    );
     (i * n[1] + j) * n[2] + k
 }
 
@@ -218,6 +287,7 @@ fn bvk_exchange(
     Ok(BvkExchange {
         translations,
         values,
+        images: bvk_images(cell, positions, n)?,
     })
 }
 
@@ -231,6 +301,7 @@ fn beta_of(elem: &crate::params::Pm7Element, orb: u8) -> f64 {
     }
 }
 
+/// The core Hamiltonian of a molecule, in eV, with the integrals that the Fock builds share.
 pub fn build_core(
     molecule: &Molecule,
     basis: &Basis,
@@ -278,6 +349,8 @@ pub fn build_core_field(
 /// `H_Γ = Σ_T H(T)` and the whole SCF reduces to the molecular one with image-summed integrals.
 /// That is why there is no separate periodic SCF driver: this function produces a
 /// [`CoreHamiltonian`] the existing loops consume unchanged.
+///
+/// In eV, like everything these building blocks return.
 pub fn build_core_periodic(
     molecule: &Molecule,
     basis: &Basis,
@@ -296,6 +369,8 @@ pub fn build_core_periodic(
 /// reaches here it has already been checked, and the term added is the same one the molecular
 /// path adds. Every periodic caller goes through this, so a field can no longer be accepted at
 /// the API boundary and then quietly dropped on the way to `h_core`.
+///
+/// In eV.
 pub fn build_core_periodic_field(
     molecule: &Molecule,
     basis: &Basis,
@@ -315,7 +390,8 @@ fn build_core_generic(
     pbc: Option<&crate::pbc::PbcOptions>,
     field: Option<&crate::field::ExternalField>,
 ) -> Result<CoreHamiltonian> {
-    use crate::pbc::{PairList, PbcMode};
+    use crate::pbc::PbcMode;
+    crate::scf::finite_coordinates(molecule)?;
     let nao = basis.nao;
     let mut h = Matrix::zeros(nao, nao);
 
@@ -347,24 +423,19 @@ fn build_core_generic(
     // A molecule containing any d-bearing atom is evaluated entirely in the
     // MNDO/d rotation frame (two-electron *and* overlap) so that H_core mixes no
     // frames; a pure sp molecule uses the faster sp Dewar–Sabelli–Klopman path.
-    let has_any_d = force_dpath
-        || molecule
-            .atoms
-            .iter()
-            .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = force_dpath || params.uses_d_kernel(molecule);
 
     // The image pair list subsumes the molecular enumeration: with no cell it is exactly the
     // `a < b, T = 0` list the molecular code used to build inline, in the same order, so the
     // molecular path stays bit-identical.
     //
-    // One cutoff is enough. Past the feather range *every* two-centre term — Coulomb and
-    // exchange alike — is exactly its point-charge monopole, and both monopoles are summed over
-    // the whole lattice by Ewald. What is left here has compact support, so the short-range
-    // cutoff is the only one the pair list needs.
+    // Past the feather range every two-centre *Coulomb and exchange* term is exactly its
+    // point-charge monopole, and both monopoles are summed over the whole lattice by Ewald. The
+    // resonance `beta.S` is not a two-electron term and has its own, longer reach, so the list
+    // also carries the pairs beyond the cutoff whose orbitals still overlap.
     let cutoff = pbc.map(|p| p.short_range_cutoff).unwrap_or(f64::INFINITY);
-    let list = PairList::cached(molecule, cutoff);
-    // Ewald removes the monopole from every Coulomb-like term; MOPAC-compat mode does not
-    // (it sums the monopoles in real space with its own truncation instead).
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, cutoff)?;
+    // Ewald removes the monopole from every Coulomb-like term; a molecule keeps it.
     let subtract_monopole = matches!(pbc.map(|p| p.mode), Some(PbcMode::Ewald));
 
     type Computed = (
@@ -372,7 +443,7 @@ fn build_core_generic(
         usize,
         bool,
         f64,
-        PairTwoElec,
+        Option<PairTwoElec>,
         [[f64; 9]; 9],
         [i32; 3],
     );
@@ -396,47 +467,28 @@ fn build_core_generic(
             );
             let r = pair.r;
             // Beyond the feather range the two-electron block is *exactly* a point charge, so
-            // for a periodic run it is built in O(1) rather than evaluated. The resonance
-            // `beta.S` is dropped with it: at 7 A a valence Slater overlap is already ~1e-11 eV
-            // once multiplied by beta, five orders below the 1e-5 kcal/mol agreement this crate
-            // holds itself to. A molecule keeps the full evaluation even past 7 A, so published
-            // molecular numbers stay bit-identical.
-            if pbc.is_some() && r > crate::pbc::FEATHER_RANGE_BOHR {
-                let v_point = if subtract_monopole {
-                    crate::constants::PM7_EV / r
-                } else {
-                    0.0
-                };
-                return Ok((
-                    a,
-                    b,
-                    pair.is_self_image(),
-                    v_point,
-                    crate::integrals::point_charge_pair(ea, eb, r),
-                    [[0.0; 9]; 9],
-                    if a == pair.a {
-                        pair.t
-                    } else {
-                        [-pair.t[0], -pair.t[1], -pair.t[2]]
-                    },
-                ));
-            }
-            let (te, s_block): (PairTwoElec, [[f64; 9]; 9]) = if has_any_d {
-                (
-                    pair_two_electron_d_g::<f64>(ea, eb, [d.x, d.y, d.z]),
-                    diat_overlap::<f64>(ea, eb, [d.x, d.y, d.z]),
-                )
+            // for a periodic run it is built in O(1) rather than evaluated. The overlap is not:
+            // it is evaluated out to where it is negligible for these two elements.
+            let translation = if a == pair.a {
+                pair.t
             } else {
-                let mut s9 = [[0.0; 9]; 9];
-                // `diatom_overlap` takes positions; feeding it the origin and the displacement
-                // is equivalent and is what makes an image pair work without inventing an
-                // image atom.
-                let s4 = diatom_overlap(ea, crate::math::Vec3::zero(), eb, d)?;
-                for i in 0..4 {
-                    s9[i][..4].copy_from_slice(&s4[i][..4]);
-                }
-                (pair_two_electron(ea, eb, d / r, r), s9)
+                // The pair was reordered heavier-first, which reverses the translation.
+                [-pair.t[0], -pair.t[1], -pair.t[2]]
             };
+            if pbc.is_some() && r > crate::pbc::FEATHER_RANGE_BOHR {
+                let s_block = crate::pbc::reach::far_overlap(ea, eb, d)?;
+                // With its monopole handed to Ewald, a pair out here is identically zero in
+                // every electron-core and two-electron term, so there is nothing to carry.
+                let te =
+                    (!subtract_monopole).then(|| crate::integrals::point_charge_pair(ea, eb, r));
+                return Ok((a, b, pair.is_self_image(), 0.0, te, s_block, translation));
+            }
+            let te = if has_any_d {
+                pair_two_electron_d_g::<f64>(ea, eb, [d.x, d.y, d.z])
+            } else {
+                pair_two_electron(ea, eb, d / r, r)
+            };
+            let s_block = pair_overlap::<f64>(ea, eb, [d.x, d.y, d.z])?;
             let v_point = if subtract_monopole {
                 crate::constants::PM7_EV / r
             } else {
@@ -447,14 +499,9 @@ fn build_core_generic(
                 b,
                 pair.is_self_image(),
                 v_point,
-                te,
+                Some(te),
                 s_block,
-                if a == pair.a {
-                    pair.t
-                } else {
-                    // The pair was reordered heavier-first, which reverses the translation.
-                    [-pair.t[0], -pair.t[1], -pair.t[2]]
-                },
+                translation,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -467,13 +514,28 @@ fn build_core_generic(
             // Kármán residue class, because the long-range exchange writes one contribution per
             // class and those classes need not appear among the interacting pairs.
             let mut ts = list.translations();
-            for t in bvk_representatives(p.kmesh.divisions()) {
-                if !ts.contains(&t) {
-                    ts.push(t);
+            let mut known: std::collections::HashSet<[i32; 3]> = ts.iter().copied().collect();
+            let mut want = |t: [i32; 3]| {
+                for t in [t, [-t[0], -t[1], -t[2]]] {
+                    if known.insert(t) {
+                        ts.push(t);
+                    }
                 }
-                let neg = [-t[0], -t[1], -t[2]];
-                if !ts.contains(&neg) {
-                    ts.push(neg);
+            };
+            let divisions = p.kmesh.divisions();
+            for t in bvk_representatives(divisions) {
+                want(t);
+            }
+            // …and the images of those classes the exchange is actually written at.
+            if let (Some(cell), PbcMode::Ewald) = (&molecule.cell, p.mode) {
+                let positions: Vec<crate::math::Vec3> =
+                    molecule.atoms.iter().map(|a| a.position).collect();
+                for (t, _) in bvk_images(cell, &positions, divisions)?
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    want(t);
                 }
             }
             ts.sort_unstable();
@@ -516,36 +578,38 @@ fn build_core_generic(
         let na = basis.atom_norb[a];
         let nb = basis.atom_norb[b];
 
-        // Electron–core attraction: e1b onto atom a's block, e2a onto atom b's block. The
-        // monopole part (`−Z·v_point` on the diagonal) is removed when Ewald will re-supply it.
         let neg_t = [-t[0], -t[1], -t[2]];
-        for i in 0..na {
-            for j in 0..na {
-                let mono = if i == j {
-                    -eb.core_charge * v_point
-                } else {
-                    0.0
-                };
-                let value = te.e1b[i][j] - mono;
-                h[(off_a + i, off_a + j)] += value;
-                // The electron–core attraction is an on-site block: it lives entirely at T = 0
-                // however far away the attracting core is.
-                if let Some(b) = bloch.as_mut() {
-                    b.at_mut([0, 0, 0])[(off_a + i, off_a + j)] += value;
+        if let Some(te) = &te {
+            // Electron–core attraction: e1b onto atom a's block, e2a onto atom b's block. The
+            // monopole part (`−Z·v_point` on the diagonal) is removed when Ewald will re-supply it.
+            for i in 0..na {
+                for j in 0..na {
+                    let mono = if i == j {
+                        -eb.core_charge * v_point
+                    } else {
+                        0.0
+                    };
+                    let value = te.e1b[i][j] - mono;
+                    h[(off_a + i, off_a + j)] += value;
+                    // The electron–core attraction is an on-site block: it lives entirely at T = 0
+                    // however far away the attracting core is.
+                    if let Some(b) = bloch.as_mut() {
+                        b.at_mut([0, 0, 0])[(off_a + i, off_a + j)] += value;
+                    }
                 }
             }
-        }
-        for i in 0..nb {
-            for j in 0..nb {
-                let mono = if i == j {
-                    -ea.core_charge * v_point
-                } else {
-                    0.0
-                };
-                let value = te.e2a[i][j] - mono;
-                h[(off_b + i, off_b + j)] += value;
-                if let Some(b) = bloch.as_mut() {
-                    b.at_mut([0, 0, 0])[(off_b + i, off_b + j)] += value;
+            for i in 0..nb {
+                for j in 0..nb {
+                    let mono = if i == j {
+                        -ea.core_charge * v_point
+                    } else {
+                        0.0
+                    };
+                    let value = te.e2a[i][j] - mono;
+                    h[(off_b + i, off_b + j)] += value;
+                    if let Some(b) = bloch.as_mut() {
+                        b.at_mut([0, 0, 0])[(off_b + i, off_b + j)] += value;
+                    }
                 }
             }
         }
@@ -571,14 +635,16 @@ fn build_core_generic(
             }
         }
 
-        pairs.push(PairIntegral {
-            a,
-            b,
-            te,
-            v_point,
-            self_image,
-            t,
-        });
+        if let Some(te) = te {
+            pairs.push(PairIntegral {
+                a,
+                b,
+                te,
+                v_point,
+                self_image,
+                t,
+            });
+        }
     }
 
     // Long-range monopole electrostatics.
@@ -635,4 +701,37 @@ fn build_core_generic(
         ewald,
         bloch,
     })
+}
+
+/// Checked by `cargo kani`, for every translation an `i32` holds and up to 256 divisions along an axis.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_residue_is_that_of_its_representative() {
+        let (x, m): (i32, u16) = (kani::any(), kani::any());
+        kani::assume(1 <= m && m <= 256);
+        let m = usize::from(m);
+        let class = residue(x, m);
+        assert!(class < m);
+        let r = symmetric_residue(class, m);
+        assert!(-(m as i32) < 2 * r && 2 * r <= m as i32);
+        assert!(r as i64 == class as i64 || r as i64 == class as i64 - m as i64);
+        assert!(residue(r, m) == class);
+    }
+
+    /// One supercell on, a translation is in the same class; so it is any number of supercells on. Up to 64
+    /// divisions, and 4096 cells away.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_translation_of_the_supercell_keeps_the_class() {
+        let (x, m): (i16, u16) = (kani::any(), kani::any());
+        kani::assume(1 <= m && m <= 64 && (-4096..4096).contains(&x));
+        let x = i32::from(x);
+        let (next, m) = (x + i32::from(m), usize::from(m));
+        assert!(residue(next, m) == residue(x, m));
+        assert!(x < 0 || x as usize >= m || residue(x, m) == x as usize);
+    }
 }

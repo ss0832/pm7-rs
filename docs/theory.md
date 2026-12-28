@@ -29,8 +29,8 @@ field energy is
 E(F) = E_0 + F · mu           (not −F·mu)      hence  F = −E_physical
 ```
 
-`pm7-rs` keeps MOPAC's sign, because `FIELD=` is what the number means. The input unit is
-volts/Ångström; internally `f = F · a_0`, in eV per e·Bohr, so positions stay in Bohr.
+`pm7-rs` keeps MOPAC's sign, because `FIELD=` is what the number means. The input is in
+atomic units or, as MOPAC's, in volts/Ångström; internally `f = F · a_0`, in eV per e·Bohr, so positions stay in Bohr.
 
 ### C-2 · There are three dipole operators, and they are not interchangeable
 
@@ -84,10 +84,11 @@ contracted.
 
 ### C-6 · The dielectric tensor's minus sign is correct
 
-With C-1, the polarizability is `alpha_ab = −∂²E/∂f_a ∂f_b`, and `eps = 1 + (4π/Ω) alpha`:
+With C-1, the polarizability is `alpha_ab = −e² ∂²E/∂f_a ∂f_b` in Bohr³, where `f` is in V/Bohr and
+`e² = 27.211 eV·Bohr`, and `eps = 1 + (4π/Ω) alpha`:
 
 ```text
-eps_ab = delta_ab − (4π/Ω) · ∂²E/∂f_a ∂f_b
+eps_ab = delta_ab − (4πe²/Ω) · ∂²E/∂f_a ∂f_b
 ```
 
 The minus sign follows from C-1 and must not be "corrected" to a plus.
@@ -95,11 +96,12 @@ The minus sign follows from C-1 and must not be "corrected" to a plus.
 ### C-7 · The LO–TO non-analytic term
 
 ```text
-D^NA_{Aa,Bb}(q̂) = (4π/Ω) · (Σ_c q̂_c Z*_{A,ca}) (Σ_d q̂_d Z*_{B,db}) / (q̂ · eps · q̂)
+D^NA_{Aa,Bb}(q̂) = (4πe²/Ω) · (Σ_c q̂_c Z*_{A,ca}) (Σ_d q̂_d Z*_{B,db}) / (q̂ · eps · q̂)
 ```
 
 The **field** index contracts with `q̂`; the **displacement** index is the force-constant index. It
-is added to the force constants (eV/Bohr²) **before** mass weighting, and only for a 3-D cell.
+is added to the force constants **before** mass weighting. In a chain or a slab the limit is
+zero.
 Nothing adds it implicitly, because the `q → 0` limit is direction dependent and a silently chosen
 direction is a wrong answer rather than an approximate one.
 
@@ -121,7 +123,7 @@ minimal valence basis of Slater orbitals. Each atom contributes
 | s only | 1 | s |
 | s, p | 4 | s, p<sub>x</sub>, p<sub>y</sub>, p<sub>z</sub> |
 | s, p, d | 9 | + the five d functions (MNDO/d) |
-| Sparkle lanthanide (Z 58–70) | 0 | +3 point core, no AOs |
+| Sparkle lanthanide (Z 57–71) | 0 | +3 point core, no AOs |
 
 The NDDO working basis is treated as orthonormal, so the SCF Fock problem is an **ordinary**
 symmetric eigenproblem; the overlap matrix enters the resonance terms rather than acting as a
@@ -154,7 +156,7 @@ I_feathered = I·c                      (higher multipoles)
 c = 1 - exp(-(r_Angstrom - 7)^2 · 0.22)   for r < 7 Angstrom, else 0
 ```
 
-The switch is C¹ at 7 Å, so gradients and Hessians remain smooth. This applies to the core–core,
+The switch is C¹ at 7 Å, so gradients are continuous; a Hessian element of two atoms has a finite jump there. This applies to the core–core,
 electron–core, and two-electron blocks alike, and is what makes heats of formation reproduce
 MOPAC to the printed 1e-5 kcal/mol.
 
@@ -167,7 +169,8 @@ equally aufbau-valid basin than MOPAC's.
 
 ## Post-SCF corrections
 
-Applied according to the selected method (`Pm7Minus` disables all of them):
+PM7-minus leaves out dispersion, hydrogen bonds and the H–H term; the molecular-mechanics ones belong to
+every method:
 
 - **Dispersion** — a D2-style `-C6/R^6` term with Fermi damping, Slater–Kirkwood `C6` combination
   and per-element `R0`; the carbon `C6` depends on the perceived coordination number.
@@ -175,6 +178,8 @@ Applied according to the selected method (`Pm7Minus` disables all of them):
   donor–H···acceptor arrangement (angles, torsions, and distance dampings). Unlike the PM6-DH2
   form it carries no dependence on the SCF charges.
 - **PM7-HH** — an additional short-range H–H repulsion, used only by the `Pm7Hh` method.
+- **C≡C and Si–O–H** — MOPAC's molecular-mechanics terms: 12 kcal/mol for each acetylenic bond, and the
+  angle at the oxygen of a silanol. The one for amides (`MMOK`) is not included ([scope.md](scope.md)).
 
 ## Heat of formation
 
@@ -199,7 +204,7 @@ three types:
   Pulay terms, since the basis is orthonormal).
 - **Hessian** — the `Dual2` skeleton plus the orbital response from a CPHF (RHF) / UCPHF (UHF)
   solve. Because CPHF is a *linear* system whose operator is symmetric positive definite at a
-  stable closed-shell solution, the restricted solver is a **preconditioned conjugate gradient**,
+  stable solution, the solver is a **preconditioned conjugate gradient**, over the rotations of both spins,
   which converges on `√κ` rather than on a fixed-point spectral radius. The DIIS-accelerated fixed
   point that preceded it is kept as the fallback for an operator that is not positive definite — a
   saddle point, or an SCF solution that is not a minimum — where CG has no meaning. Either way an
@@ -331,7 +336,7 @@ a Bloch sum over it over-counts.
 ### Divide and conquer
 
 Subsystems are cores plus buffers, each diagonalized separately, and two things hold them
-together: **one global Fermi level**, found by bisection on the total electron count, and an
+together: **one global Fermi level** per spin, found by bisection on the electron count, and an
 **environment potential** carrying the monopole field of everything a subsystem does not contain.
 The global density is reassembled with Dixon–Merz weights (1 for core–core, ½ for core–buffer),
 normalized by the realized weight total so they are a partition of unity even at buffer edges.
@@ -344,4 +349,7 @@ electronic half once per subsystem, an `N²` error.
 
 Dense linear algebra uses `faer` (pure Rust; no LAPACK/BLAS). Pair- and coordinate-level loops
 are parallelized with `rayon` in a **bit-identical** way: work is split across threads but each
-result accumulates in the original order, so the thread count never changes the numbers.
+result accumulates in the original order, so they do not depend on the thread count. The
+diagonalization of a matrix of some 60 orbitals or more is shared between threads by `faer`, and its last
+bits do: two runs of a larger system with different `RAYON_NUM_THREADS` agree to rounding (some
+1e-13 relative in the energy), not to the bit. Set `RAYON_NUM_THREADS=1` where the bits matter.

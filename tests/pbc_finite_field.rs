@@ -43,7 +43,7 @@ fn hydrogen(a_ang: f64) -> Molecule {
 
 fn options() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 500,
         pbc: Some(PbcOptions {
@@ -89,7 +89,9 @@ fn the_two_field_treatments_refuse_to_be_combined() {
     let params = Pm7Parameters::standard().unwrap();
     let molecule = hydrogen(6.0);
     let mut opts = options();
-    opts.field = Some(pm7_rs::ExternalField::new(0.0, 0.1, 0.0));
+    opts.field = Some(pm7_rs::ExternalField::from_volts_per_angstrom(
+        0.0, 0.1, 0.0,
+    ));
     let err = run_finite_field(
         &molecule,
         &params,
@@ -134,7 +136,8 @@ fn the_finite_field_polarizability_agrees_with_the_cphf_one() {
     let molecule = hydrogen(6.0);
     let opts = options();
     let ff = FiniteFieldOptions::default();
-    let field = 2.0e-4;
+    // 2e-4 V/Bohr.
+    let field = 2.0e-4 * pm7_rs::constants::EV_TO_HARTREE;
 
     let plus = run_finite_field(
         &molecule,

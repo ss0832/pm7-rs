@@ -35,10 +35,12 @@
 //! where the reported density is the mixed one and the energy came from the unmixed — and because
 //! having the two SCF paths differ in that discipline is what made the question hard to answer.
 
+mod ev_units;
+use ev_units::closed_form_gradient;
 use pm7_rs::cell::Cell;
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{closed_form_gradient, run_pm7, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{run_pm7, Molecule, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::method("pm7-".parse().unwrap()).unwrap()
@@ -68,7 +70,7 @@ fn hf_chain(displacement: f64) -> Molecule {
 fn options(p_tol: f64) -> Pm7Options {
     Pm7Options {
         method: "pm7-".parse().unwrap(),
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol,
         max_scf: 2000,
         pbc: Some(PbcOptions {

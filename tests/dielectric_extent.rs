@@ -33,7 +33,7 @@ fn a0() -> f64 {
 fn options(mesh: KMesh) -> Pm7Options {
     Pm7Options {
         method: "pm7-".parse().unwrap(),
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 800,
         pbc: Some(PbcOptions {
@@ -131,19 +131,23 @@ fn the_low_dimensional_law_closes_on_the_three_dimensional_one() {
     let volume = field.volume_bohr3;
     assert!(volume > 0.0);
 
-    // `measure = volume`, `extent = 1`, so the assigned volume is the real one; a slab convention
-    // with the axis along a principal direction then gives `N = 0` in plane, and the two in-plane
-    // entries are the ones to compare. The normal carries `N = 1` by construction, so it is
-    // deliberately not part of this comparison — that is what the *next* test is about.
+    // `measure = volume`, `extent = 20`, so the assigned volume is twenty times the real one and
+    // `ε − 1` a twentieth; a slab convention with the axis along a principal direction gives `N = 0`
+    // in plane, and the two in-plane entries are the ones to compare. The normal carries `N = 1` by
+    // construction, so it is deliberately not part of this comparison — that is what the *next* test
+    // is about, and it is what the dilution is for: at its own density diamond is past the point
+    // where a slab could screen the whole field across it.
     let eps = epsilon_from_polarizability(
         &field.polarizability,
         Vec3::new(0.0, 0.0, 1.0),
         volume,
-        ExtentConvention::SlabThickness(1.0),
+        ExtentConvention::SlabThickness(20.0),
     )
     .unwrap();
     for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
-        let (a, b) = (eps.get(i, j), field.dielectric.get(i, j));
+        let unit = if i == j { 1.0 } else { 0.0 };
+        let a = 20.0 * (eps.get(i, j) - unit);
+        let b = field.dielectric.get(i, j) - unit;
         assert!(
             (a - b).abs() < 1.0e-10,
             "in-plane ({i},{j}): extent law gives {a:.12}, born_and_dielectric {b:.12}"
@@ -245,6 +249,7 @@ fn a_chain_gets_an_epsilon_and_thickness_free_invariants() {
 fn a_larger_extent_dilutes_the_response() {
     let molecule = bn_sheet();
     let mut last = f64::INFINITY;
+    let mut sheet = None;
     for thickness in [4.0_f64, 8.0, 16.0, 32.0] {
         let out = dielectric_with_extent(
             &molecule,
@@ -264,11 +269,11 @@ fn a_larger_extent_dilutes_the_response() {
             "epsilon did not fall when the thickness grew: {last:.6} then {in_plane:.6}"
         );
         last = in_plane;
+        // `(ε − 1) d` is the sheet's own, whatever the thickness.
+        let own = (in_plane - 1.0) * thickness;
+        assert!((own - *sheet.get_or_insert(own)).abs() < 1.0e-9);
+        assert!((own - out.invariants.parallel).abs() < 1.0e-2 * own);
     }
-    assert!(
-        last < 1.5,
-        "a 32 Bohr thick sheet is mostly vacuum and its epsilon should be near 1, got {last:.6}"
-    );
 }
 
 /// The dimensionality of the cell and of the convention have to agree, and a 3-D cell is refused.

@@ -16,12 +16,12 @@
 //! stress vanishing, and two different starting cells that relax to the same structure must agree
 //! — neither statement depends on what PM7 thinks a lattice constant is.
 
+mod ev_units;
+use ev_units::analytic_stress;
 use pm7_rs::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{
-    analytic_stress, optimize, Atom, Cell, Molecule, OptOptions, Pm7Options, Pm7Parameters,
-};
+use pm7_rs::{optimize, Atom, Cell, Molecule, OptOptions, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::standard().expect("PM7 parameters")

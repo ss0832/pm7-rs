@@ -110,6 +110,37 @@ impl CMatrix {
         out
     }
 
+    /// `[[A, −B], [B, A]]` for `A + iB`: the same algebra in real numbers. A Hermitian matrix gives a
+    /// symmetric one with every eigenvalue twice, and a projector one of twice the rank.
+    pub(crate) fn as_real(&self) -> Matrix {
+        let n = self.n;
+        let mut out = Matrix::zeros(2 * n, 2 * n);
+        for i in 0..n {
+            for j in 0..n {
+                let (re, im) = self.get(i, j);
+                out[(i, j)] = re;
+                out[(i + n, j + n)] = re;
+                out[(i + n, j)] = im;
+                out[(i, j + n)] = -im;
+            }
+        }
+        out
+    }
+
+    /// The inverse of [`Self::as_real`], averaged over the two places each part stands in.
+    pub(crate) fn from_real(a: &Matrix) -> Self {
+        let n = a.rows / 2;
+        let mut out = Self::zeros(n);
+        for i in 0..n {
+            for j in 0..n {
+                let re = 0.5 * (a[(i, j)] + a[(i + n, j + n)]);
+                let im = 0.5 * (a[(i + n, j)] - a[(i, j + n)]);
+                out.set(i, j, re, im);
+            }
+        }
+        out
+    }
+
     /// Largest deviation from Hermiticity, `max |M − M†|`. A Bloch matrix built from blocks
     /// satisfying `H(−T) = H(T)ᵀ` is Hermitian by construction, so this is a cheap invariant
     /// check rather than a repair.
@@ -129,11 +160,30 @@ impl CMatrix {
     /// Eigenvalues (ascending) and eigenvectors (columns) of a Hermitian matrix.
     ///
     /// Only the lower triangle is read, so a matrix that is Hermitian up to rounding gives the
-    /// same answer as one that is exactly Hermitian.
+    /// same answer as one that is exactly Hermitian. A matrix with no imaginary part gets real
+    /// eigenvectors, where the complex decomposition would leave each with a phase of its own.
     pub fn hermitian_eigen(&self) -> Result<(Vec<f64>, CMatrix)> {
         let n = self.n;
         if n == 0 {
             return Ok((Vec::new(), CMatrix::zeros(0)));
+        }
+        if (0..n).all(|i| (0..=i).all(|j| self.get(i, j).1 == 0.0)) {
+            let mut real = crate::linalg::Matrix::zeros(n, n);
+            for i in 0..n {
+                for j in 0..=i {
+                    let re = self.get(i, j).0;
+                    real[(i, j)] = re;
+                    real[(j, i)] = re;
+                }
+            }
+            let (values, columns) = crate::linalg::symmetric_eigen_sequential(&real)?;
+            let mut vectors = CMatrix::zeros(n);
+            for i in 0..n {
+                for j in 0..n {
+                    vectors.set(i, j, columns[(i, j)], 0.0);
+                }
+            }
+            return Ok((values, vectors));
         }
         let fa = faer::Mat::<faer::c64>::from_fn(n, n, |i, j| {
             let (re, im) = self.get(i, j);

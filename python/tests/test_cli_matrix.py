@@ -149,7 +149,7 @@ ASR = ("", "--no-acoustic-sum-rule")
 LO_TO = ("", "--lo-to 1,0,0")
 QPOINTS_PAIR = ("", "--qpoints 0,0,0 0.5,0,0")
 QPOINTS = ("", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0")
-KPATH = ("", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0 0.5,0.5,0.0")
+KPATH = ("", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0 0.25,0,0")
 EXTENT = (
     "",
     "--slab-thickness 3.33",
@@ -527,8 +527,11 @@ REJECTIONS = (
     ("energy {water} --multiplicity 2", "parity"),
     ("energy {water} --charge 1", "parity"),
     ("energy {methyl} --multiplicity 2 --reference rhf", "needs a closed shell"),
-    # This CLI refuses a k mesh with no cell where the Rust one drops it without a word.
-    ("energy {water} --kpoints 2 2 2", "--kpoints needs a cell"),
+    ("energy {water} --kpoints 2 2 2", "this structure has no cell"),
+    ("energy {water} --kshift 0.5 0.5 0.5", "this structure has no cell"),
+    ("energy {water} --smearing fermi 0.5", "this structure has no cell"),
+    ("energy {water} --pbc-mode mopac", "this structure has no cell"),
+    ("energy {water} --pbc TTF", "--pbc needs a cell"),
     ("energy {diamond} --kpoints 2 2 2 --kshift 0.25 0.25 0.25", "only 0 and 0.5"),
     ("stress {water}", "needs a periodic cell"),
     ("phonons {water}", "needs a periodic cell"),
@@ -539,13 +542,23 @@ REJECTIONS = (
     ("dielectric {sheet}", "--slab-thickness"),
     ("dielectric {sheet} --wire-cross-section 9", "periodic direction"),
     ("dielectric {diamond} --slab-thickness 3.3", "already has a volume"),
-    ("frequencies {diamond} --ir", "born"),
-    ("phonons {sheet} --lo-to 1,0,0", "needs a 3-D cell"),
-    # This CLI says which mode --dandc does not apply to; the Rust one ignores it there.
-    ("phonons {diamond} --dandc 15", "does not apply"),
+    ("phonons {sheet} --lo-to 0,0,1", "out of the periodic directions"),
+    # A flag only other modes read, one per flag.
+    ("phonons {diamond} --dandc 15", "does nothing for mode"),
+    ("energy {water} --supercell 2 1 1", "does nothing for mode"),
+    ("energy {water} --qpoints 0,0,0", "does nothing for mode"),
+    ("energy {water} --no-acoustic-sum-rule", "does nothing for mode"),
+    ("energy {water} --ir", "does nothing for mode"),
+    ("energy {water} --projection none", "does nothing for mode"),
+    ("energy {water} --molden-basis sto", "does nothing for mode"),
+    ("energy {water} --lo-to 1,0,0", "does nothing for mode"),
+    ("energy {water} --slab-thickness 3.33", "does nothing for mode"),
+    ("energy {water} --wire-cross-section 9.0", "does nothing for mode"),
+    ("energy {water} --output {out}", "does nothing for mode"),
+    ("molden {water} --json", "does nothing for mode"),
     # Advertised in --help and refused on purpose: the truncated MOPAC lattice sum was never
     # finished. The refusal is the contract, so it is pinned rather than left to chance.
-    ("energy {diamond} --pbc-mode mopac", "MopacCluster is not implemented yet"),
+    ("energy {diamond} --pbc-mode mopac", "MopacCluster is not implemented"),
 )
 
 
@@ -590,12 +603,8 @@ def test_the_advertised_mopac_lattice_sum_refuses_with_its_explanation():
     """`--pbc-mode mopac` is offered by the parser and refused by the library, on purpose."""
     code, _out, err = run(_tokens("energy {diamond} --pbc-mode mopac"))
     assert code != 0, "mopac mode is not implemented"
-    assert "MopacCluster is not implemented yet" in err, err
+    assert "MopacCluster is not implemented" in err, err
     assert "PbcMode::Ewald" in err, err
-    # And it is a refusal, not a crash: the same flag on a molecule is simply inert, because
-    # there is no lattice sum to do.
-    code, _out, err = run(_tokens("energy {water} --pbc-mode mopac"))
-    assert code == 0, err
 
 
 # --- the ledger: flags that are read, and flags that are not ------------------------------------
@@ -638,22 +647,6 @@ DIFFERENTIAL = (
     ("output-molden", "molden {water}", "--output {out}"),
     # Inert on purpose: a default named explicitly.
     ("pbc-mode-ewald", "energy {diamond}", "--pbc-mode ewald"),
-    # Flags belonging to another mode entirely.
-    ("stray-supercell", "energy {water}", "--supercell 2 1 1"),
-    ("stray-qpoints", "energy {water}", "--qpoints 0,0,0"),
-    ("stray-asr", "energy {water}", "--no-acoustic-sum-rule"),
-    ("stray-ir", "energy {water}", "--ir"),
-    # Same shape as --ir above: argparse has no per-mode flag table, so a flag only `frequencies`
-    # reads is accepted and dropped on every other mode. The Rust CLI refuses it by name through
-    # MODE_FLAGS. Ledgered rather than fixed, because fixing it means giving this CLI a per-mode
-    # table of its own, which is a larger change than the divergence justifies.
-    ("stray-projection", "energy {water}", "--projection none"),
-    ("stray-molden-basis", "energy {water}", "--molden-basis sto"),
-    ("stray-lo-to", "energy {water}", "--lo-to 1,0,0"),
-    ("stray-slab", "energy {water}", "--slab-thickness 3.33"),
-    ("stray-wire", "energy {water}", "--wire-cross-section 9.0"),
-    ("stray-output", "energy {water}", "--output {out}"),
-    ("stray-json-molden", "molden {water}", "--json"),
     # The one flag `optimize` ought to own: this CLI writes the file only for `molden`.
     ("output-optimize", "optimize {water}", "--output {out}"),
     # The origin of a point-charge dipole is only a choice for a charged species, and only `--json`
@@ -666,39 +659,14 @@ DIFFERENTIAL = (
     ),
     # ... and on the modes that drop it before it reaches the library.
     ("dipole-origin-born", "born {diamond}", "--dipole-origin charge"),
-    # Periodic flags on a molecule. `--kpoints` is refused here (see REJECTIONS); the rest are not.
-    ("no-cell-kshift", "energy {water}", "--kshift 0.5 0.5 0.5"),
-    ("no-cell-smearing", "energy {water}", "--smearing fermi 0.5"),
-    ("no-cell-pbc-mode", "energy {water}", "--pbc-mode mopac"),
-    ("no-cell-pbc", "energy {water}", "--pbc TTF"),
 )
 
-# Flags that today produce byte-identical output with and without them.
-#
-# `pbc-mode-ewald` is correct: naming the default must not move the answer. Everything after it is
-# the defect this test exists to record -- the flag is parsed, accepted, and never read.
-# `output-optimize` used to be the sharpest of them -- the Rust CLI's `--opt-output` wrote the
-# optimized geometry and this one silently did not, so the same intent expressed to the two command
-# lines gave a file on one and nothing on the other. Fixed in 0.2.3 and gone from this list.
+# Flags that produce byte-identical output with and without them, and should: a default named
+# explicitly, and an `Pm7Options` field that travels with every mode whether or not it is read.
 KNOWN_NO_OPS = {
     "pbc-mode-ewald",
     "acoustic-sum-rule-default",
-    "stray-supercell",
-    "stray-qpoints",
-    "stray-asr",
-    "stray-ir",
-    "stray-projection",
-    "stray-molden-basis",
-    "stray-lo-to",
-    "stray-slab",
-    "stray-wire",
-    "stray-output",
-    "stray-json-molden",
     "dipole-origin-born",
-    "no-cell-kshift",
-    "no-cell-smearing",
-    "no-cell-pbc-mode",
-    "no-cell-pbc",
 }
 
 
@@ -734,14 +702,13 @@ def test_the_output_flag_writes_a_file_where_it_means_something():
     geometry. That is the worst shape a flag can have -- the user waits for a file that was never
     going to arrive and the exit status says it worked -- so it is fixed rather than pinned.
 
-    `energy --output` still writes nothing. Unlike the Rust CLI, argparse has no per-mode flag
-    table to refuse it with; that divergence is in `KNOWN_NO_OPS` as `stray-output`.
+    `energy --output` is refused, as the Rust CLI refuses it.
     """
     for mode, writes in (("molden", True), ("optimize", True), ("energy", False)):
         target = _DIR / f"written_by_{mode}.out"
         target.unlink(missing_ok=True)
         code, _out, err = run(_tokens(f"{mode} {{water}} --output {target}"))
-        assert code == 0, err
+        assert (code == 0) is writes, err
         assert target.exists() is writes, (
             f"`{mode} --output` wrote a file: {target.exists()}, expected {writes}"
         )

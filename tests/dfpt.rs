@@ -11,11 +11,13 @@
 //!
 //! Anything that satisfies both is not plausibly wrong.
 
+mod ev_units;
+use ev_units::{analytic_hessian, dynamical_matrix_ev, force_constants_ev, numerical_hessian};
 use pm7_rs::cell::Cell;
 use pm7_rs::dfpt::{dynamical_matrix_dfpt, DfptOptions};
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{analytic_hessian, force_constants, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{force_constants, Molecule, Pm7Options, Pm7Parameters};
 
 fn params(method: &str) -> Pm7Parameters {
     Pm7Parameters::method(method.parse().unwrap()).unwrap()
@@ -28,7 +30,7 @@ fn a0() -> f64 {
 fn options(method: &str, mesh: KMesh) -> Pm7Options {
     Pm7Options {
         method: method.parse().unwrap(),
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         // Tight, because the references are finite differences; and a generous iteration budget,
         // because a displaced 1-D chain on a k mesh is one of the slower SCF cases.
         p_tol: 1.0e-8,
@@ -156,7 +158,7 @@ fn at_the_zone_centre_it_reproduces_the_analytic_hessian() {
     )
     .expect("DFPT");
     assert!(out.converged, "the response did not converge");
-    let (real, imaginary) = worst_difference(&reference, &out.force_constants);
+    let (real, imaginary) = worst_difference(&reference, &force_constants_ev(&out.force_constants));
     assert!(
         imaginary < 1.0e-8,
         "D(0) should be real but has an imaginary part of {imaginary:.3e}"
@@ -176,7 +178,7 @@ fn a_multi_point_mesh_still_reproduces_the_zone_centre_hessian() {
             let opts = options("pm7-", KMesh::grid(n, 1, 1));
             // `analytic_hessian` samples Γ only, so the reference here is the numerical Hessian,
             // which differentiates the k-point-correct analytic gradient.
-            let reference = pm7_rs::numerical_hessian(&molecule, &params("pm7-"), &opts, 1.0e-3)
+            let reference = numerical_hessian(&molecule, &params("pm7-"), &opts, 1.0e-3)
                 .expect("numerical Hessian");
             let out = dynamical_matrix_dfpt(
                 &molecule,
@@ -190,7 +192,8 @@ fn a_multi_point_mesh_still_reproduces_the_zone_centre_hessian() {
                 out.converged,
                 "{name} {n}×1×1: the response did not converge"
             );
-            let (real, imaginary) = worst_difference(&reference, &out.force_constants);
+            let (real, imaginary) =
+                worst_difference(&reference, &force_constants_ev(&out.force_constants));
             let scale = (0..reference.rows)
                 .flat_map(|i| (0..reference.cols).map(move |j| (i, j)))
                 .fold(1.0_f64, |m, (i, j)| m.max(reference[(i, j)].abs()));
@@ -216,7 +219,7 @@ fn at_a_commensurate_wavevector_it_reproduces_the_supercell() {
         let opts = options("pm7-", KMesh::grid(2, 1, 1));
         let fc = force_constants(&molecule, &params("pm7-"), &opts, [2, 1, 1])
             .expect("supercell force constants");
-        let reference = fc.dynamical_matrix([0.5, 0.0, 0.0]);
+        let reference = dynamical_matrix_ev(&fc.dynamical_matrix([0.5, 0.0, 0.0]));
 
         let out = dynamical_matrix_dfpt(
             &molecule,
@@ -227,7 +230,7 @@ fn at_a_commensurate_wavevector_it_reproduces_the_supercell() {
         )
         .expect("DFPT");
         assert!(out.converged, "{name}: the response did not converge");
-        let mine = out.dynamical_matrix();
+        let mine = dynamical_matrix_ev(&out.dynamical_matrix());
         let mut worst = 0.0_f64;
         let mut scale = 1.0_f64;
         for i in 0..mine.n {
@@ -264,7 +267,7 @@ fn at_a_complex_phase_wavevector_it_reproduces_the_supercell() {
             let opts = options("pm7-", KMesh::grid(repeat, 1, 1));
             let fc = force_constants(&molecule, &params("pm7-"), &opts, [repeat, 1, 1])
                 .expect("supercell force constants");
-            let reference = fc.dynamical_matrix([q, 0.0, 0.0]);
+            let reference = dynamical_matrix_ev(&fc.dynamical_matrix([q, 0.0, 0.0]));
 
             let out = dynamical_matrix_dfpt(
                 &molecule,
@@ -278,7 +281,7 @@ fn at_a_complex_phase_wavevector_it_reproduces_the_supercell() {
                 out.converged,
                 "{name}: the response did not converge at q={q}"
             );
-            let mine = out.dynamical_matrix();
+            let mine = dynamical_matrix_ev(&out.dynamical_matrix());
             let (mut worst, mut scale, mut imaginary) = (0.0_f64, 1.0_f64, 0.0_f64);
             for i in 0..mine.n {
                 for j in 0..mine.n {
@@ -325,7 +328,7 @@ fn the_post_scf_corrections_are_in_the_dynamical_matrix() {
     )
     .expect("DFPT");
     assert!(out.converged, "the response did not converge");
-    let (real, imaginary) = worst_difference(&reference, &out.force_constants);
+    let (real, imaginary) = worst_difference(&reference, &force_constants_ev(&out.force_constants));
     assert!(imaginary < 1.0e-8, "D(0) imaginary part {imaginary:.3e}");
     assert!(
         real < 2.0e-4,
@@ -374,14 +377,15 @@ fn a_shifted_mesh_uses_the_mesh_the_scf_used() {
 
     // At q = 0 the answer must still be real and must still satisfy the acoustic sum rule: a
     // translation of the whole chain costs nothing whatever mesh samples it.
-    let n = out.force_constants.n;
+    let found = force_constants_ev(&out.force_constants);
+    let n = found.n;
     let mut worst_row = 0.0f64;
     for i in 0..n {
         for axis in 0..3 {
             let mut re_sum = 0.0;
             let mut im_sum = 0.0;
             for atom in 0..n / 3 {
-                let (re, im) = out.force_constants.get(i, 3 * atom + axis);
+                let (re, im) = found.get(i, 3 * atom + axis);
                 re_sum += re;
                 im_sum += im;
             }
@@ -416,12 +420,15 @@ fn a_gamma_kmesh_is_accepted_rather_than_refused() {
         &DfptOptions::default(),
     )
     .expect("DFPT");
-    let n = out.force_constants.n;
-    for i in 0..n {
-        for j in 0..n {
-            let (a, _) = out.force_constants.get(i, j);
-            let (b, _) = explicit.force_constants.get(i, j);
-            assert!((a - b).abs() < 1.0e-10, "({i},{j}): {a} vs {b}");
+    let found = force_constants_ev(&out.force_constants);
+    let explicit = force_constants_ev(&explicit.force_constants);
+    for i in 0..found.n {
+        for j in 0..found.n {
+            let (a, _) = found.get(i, j);
+            let (b, _) = explicit.get(i, j);
+            // The k-resolved SCF begins from the density of the Γ-point one and accepts it, so the two agree
+            // to the tolerance of an SCF and not to rounding.
+            assert!((a - b).abs() < 1.0e-7, "({i},{j}): {a} vs {b}");
         }
     }
 }
@@ -460,11 +467,13 @@ fn a_forced_uhf_closed_shell_reproduces_the_rhf_response() {
             )
             .expect("forced-UHF DFPT");
 
+            let a = force_constants_ev(&a.force_constants);
+            let b = force_constants_ev(&b.force_constants);
             let (mut worst, mut scale) = (0.0_f64, 1.0_f64);
-            for i in 0..a.force_constants.n {
-                for j in 0..a.force_constants.n {
-                    let (ar, ai) = a.force_constants.get(i, j);
-                    let (br, bi) = b.force_constants.get(i, j);
+            for i in 0..a.n {
+                for j in 0..a.n {
+                    let (ar, ai) = a.get(i, j);
+                    let (br, bi) = b.get(i, j);
                     scale = scale.max(ar.abs()).max(ai.abs());
                     worst = worst.max((ar - br).abs()).max((ai - bi).abs());
                 }
@@ -490,8 +499,8 @@ fn an_open_shell_chain_reproduces_the_numerical_hessian() {
 
     let mut opts = options("pm7-", KMesh::grid(2, 1, 1));
     opts.multiplicity = 2;
-    let reference = pm7_rs::numerical_hessian(&molecule, &params("pm7-"), &opts, 1.0e-3)
-        .expect("numerical Hessian");
+    let reference =
+        numerical_hessian(&molecule, &params("pm7-"), &opts, 1.0e-3).expect("numerical Hessian");
     let out = dynamical_matrix_dfpt(
         &molecule,
         &params("pm7-"),
@@ -502,7 +511,7 @@ fn an_open_shell_chain_reproduces_the_numerical_hessian() {
     .expect("open-shell DFPT");
     assert!(out.converged, "the open-shell response did not converge");
 
-    let (real, imaginary) = worst_difference(&reference, &out.force_constants);
+    let (real, imaginary) = worst_difference(&reference, &force_constants_ev(&out.force_constants));
     let scale = (0..reference.rows)
         .flat_map(|i| (0..reference.cols).map(move |j| (i, j)))
         .fold(1.0_f64, |m, (i, j)| m.max(reference[(i, j)].abs()));
@@ -586,6 +595,7 @@ fn forcing_uhf_on_a_closed_shell_reproduces_the_restricted_field_response() {
         "forced UHF moved a Born charge by {worst_born:.3e} against a scale of {scale:.3e}"
     );
 
+    // In Bohr³.
     let mut worst_alpha = 0.0_f64;
     let mut alpha_scale = 0.0_f64;
     for a in 0..3 {
@@ -599,11 +609,11 @@ fn forcing_uhf_on_a_closed_shell_reproduces_the_restricted_field_response() {
         }
     }
     assert!(
-        alpha_scale > 1.0e-3,
+        alpha_scale > 0.03,
         "the polarizability is trivially small: {alpha_scale:.3e}"
     );
     assert!(
-        worst_alpha < 1.0e-8 * alpha_scale.max(1.0),
+        worst_alpha < 1.0e-8 * alpha_scale,
         "forced UHF moved the polarizability by {worst_alpha:.3e} against {alpha_scale:.3e}"
     );
 }
@@ -679,34 +689,14 @@ fn an_open_shell_cell_has_its_own_field_response() {
     }
 }
 
-/// **A degeneracy the sampling mesh does not resolve, and neither tolerance owns it.**
+/// **A degeneracy of the crystal is one on every mesh, on it and off it.**
 ///
-/// Along `[1, 0, 0]` in diamond the two transverse acoustic branches are degenerate by symmetry,
-/// so a splitting between them is numerical and worth attributing. The release plan recorded one —
-/// `377.2476` against `377.3460 cm^-1` at `q = (0.25, 0, 0)` — and named two suspects: the CG
-/// tolerance, or the Hermiticity threshold in `dfpt.rs`.
-///
-/// It is neither. Measured:
-///
-/// | mesh | TA pair (cm^-1) | split |
-/// |---|---|---|
-/// | 2x2x2 | 377.2476 / 377.3460 | **0.098** |
-/// | 3x3x3 | 396.5690 / 396.5690 | 0.0000 |
-/// | 4x4x4 | 399.2947 / 399.2947 | 0.0000 |
-/// | 5x5x5 | 399.6508 / 399.6509 | 0.0000 |
-/// | 6x6x6 | 399.8903 / 399.8913 | 0.0009 |
-///
-/// and tightening the tolerances moves it not at all — exactly degenerate at a 4x4x4 mesh across
-/// `dfpt_tolerance` from `1e-8` to `1e-12` and `scf_tolerance` from `1e-7` to `1e-11`. So the
-/// splitting is **under-sampling**: a 2x2x2 mesh does not resolve the point group that makes the
-/// two branches degenerate, and the `k` and `k + q` sets it offers at `q = (0.25, 0, 0)` are not
-/// related by the symmetry the degeneracy rests on. It is a property of the mesh, not a defect in
-/// the solver, and it is the same mesh that puts the frequency 22 cm^-1 below the converged value.
-///
-/// This test pins the resolution rather than the number: refine the mesh and the splitting has to
-/// go, whatever it happens to be at the coarse end.
+/// Along `[1, 0, 0]` in diamond the two transverse acoustic branches are degenerate by symmetry. On a
+/// 2x2x2 mesh `k + q` falls between the mesh points for `q = (0.25, 0, 0)`, and through 0.2.4 the pair
+/// came out split by 0.098 cm^-1 there: the long-range exchange was written at one image of each
+/// residue class, which has less symmetry than the crystal.
 #[test]
-fn the_transverse_acoustic_degeneracy_is_a_mesh_artefact() {
+fn the_transverse_acoustic_branches_are_degenerate_on_every_mesh() {
     let a = 3.567 * a0();
     let cell = Cell::new(&[
         Vec3::new(0.0, a * 0.5, a * 0.5),
@@ -749,25 +739,16 @@ fn the_transverse_acoustic_degeneracy_is_a_mesh_artefact() {
         (ta[1] - ta[0]).abs()
     };
 
-    let coarse = split(2);
-    let refined = split(4);
-    assert!(
-        coarse > 0.05,
-        "the 2x2x2 artefact should still be there ({coarse} cm^-1); if it has gone, this test no \
-         longer measures anything and the doc comment above is stale"
-    );
-    assert!(
-        refined < 1.0e-3,
-        "refining the mesh must close the splitting, and it did not: {coarse} at 2x2x2 against \
-         {refined} at 4x4x4"
-    );
+    for mesh in [2, 4] {
+        let split = split(mesh);
+        assert!(split < 1.0e-3, "{mesh}x{mesh}x{mesh}: {split} cm^-1");
+    }
 }
 
 /// Zinc blende ZnS in its fcc primitive cell — a cell whose PM7 gap depends on the mesh.
 ///
-/// It is the fixture for the partial-occupation gate precisely because of that dependence: the
-/// same structure is spuriously metallic at `3×3×3` and gapped at `4×4×4`, so one geometry
-/// exercises both sides of the gate and nothing else about the two runs differs.
+/// The same structure is spuriously metallic at `3×3×3` and gapped at `4×4×4`, so one geometry
+/// exercises both kinds of response and nothing else about the two runs differs.
 fn zinc_blende_zns() -> Molecule {
     let a = 5.41 * a0();
     let cell = Cell::new(&[
@@ -789,30 +770,36 @@ fn zinc_blende_zns() -> Molecule {
     .with_cell(cell)
 }
 
-/// A `q = 0` response of a genuinely partially occupied cell is refused; everything else is not.
+/// Rock-salt LiF in its fcc primitive cell, an insulator on every mesh.
+fn lithium_fluoride() -> Molecule {
+    let half = 0.5 * 4.02 * a0();
+    let atom = |z, x| pm7_rs::Atom {
+        z,
+        position: Vec3::new(x, 0.0, 0.0),
+    };
+    let cell = Cell::new(&[
+        Vec3::new(0.0, half, half),
+        Vec3::new(half, 0.0, half),
+        Vec3::new(half, half, 0.0),
+    ])
+    .unwrap();
+    Molecule::new(vec![atom(3, 0.0), atom(9, half)]).with_cell(cell)
+}
+
+/// A partially occupied cell has phonons at every wavevector and no dielectric constant.
 ///
-/// The response carries no integer-occupation assumption — band pairs are weighted by `Δf/Δε`,
-/// which is the metallic form — so this is not a gate on metals. It is a gate on the one place the
-/// implementation is **incomplete**: a uniform perturbation moves the Fermi level, and the
-/// intraband term that goes with holding the electron count fixed is not implemented, so a zone
-/// centre computed for a partially occupied cell is wrong by an amount the result does not show.
-///
-/// Three claims, and each fails differently if the gate is written wrong:
-///
-/// * the **gapless** mesh is refused at `q = 0` — a gate that tested the entropy instead, or that
-///   ran only when smearing was absent, would let this through;
-/// * the same cell, mesh and width at **`q ≠ 0`** is *not* refused — the missing term vanishes
-///   there by symmetry, and gating on occupations alone would wrongly stop it;
-/// * the **gapped** mesh is not refused although it is smeared — smearing applied to a cell with a
-///   gap is a change of path and not of answer, and a gate on "is there smearing" would stop it.
+/// The zone centre used to be refused, for want of the shift of the Fermi level that keeps the
+/// electron count fixed. Its force constants against finite differences are in
+/// `python/tests/test_v1_crystals.py`; here, what holds exactly: a uniform translation costs nothing,
+/// and `D(q + G) = D(q)`.
 #[test]
-fn a_partially_occupied_zone_centre_is_refused_and_nothing_else_is() {
+fn a_partially_occupied_cell_has_phonons_and_no_dielectric_constant() {
     let molecule = zinc_blende_zns();
-    let smeared = |mesh: usize| -> Pm7Options {
+    let smeared = |mesh: usize, width_ev: f64| -> Pm7Options {
         let mut opts = options("pm7", KMesh::grid(mesh, mesh, mesh));
         opts.pbc = Some(PbcOptions {
             kmesh: KMesh::grid(mesh, mesh, mesh),
-            smearing: pm7_rs::pbc::Smearing::FermiDirac { width_ev: 0.10 },
+            smearing: pm7_rs::pbc::Smearing::FermiDirac { width_ev },
             ..PbcOptions::default()
         });
         opts
@@ -822,20 +809,47 @@ fn a_partially_occupied_zone_centre_is_refused_and_nothing_else_is() {
     };
 
     // 3x3x3: PM7 leaves this cell gapless, so a third of a state sits on either side of E_F.
-    let error = solve(&smeared(3), [0.0; 3])
-        .expect_err("a gapless zone centre must be refused, not answered");
-    let message = error.to_string();
+    let metal = smeared(3, 0.10);
+    let centre = solve(&metal, [0.0; 3]).unwrap();
+    let largest = centre.force_constants.get(0, 0).0;
+    for i in 0..3 {
+        let (a, b) = (
+            centre.force_constants.get(i, i).0,
+            centre.force_constants.get(i, i + 3).0,
+        );
+        assert!((a + b).abs() < 1.0e-6 * largest, "{a} {b}");
+    }
+    let across = solve(&metal, [-1.0, 0.0, 2.0]).unwrap();
+    for (a, b) in centre
+        .force_constants
+        .re
+        .iter()
+        .zip(&across.force_constants.re)
+    {
+        assert!((a - b).abs() < 1.0e-9 * largest);
+    }
+    solve(&metal, [1.0 / 3.0, 0.0, 0.0]).unwrap();
+    let field = |opts: &Pm7Options| {
+        pm7_rs::born_and_dielectric(&molecule, &params("pm7"), opts, &DfptOptions::default())
+    };
+    let message = field(&metal).unwrap_err().to_string();
+    assert!(message.contains("metal"), "{message}");
+
+    // Smearing in a cell with a gap leaves the occupations integral, and there is a field response
+    // like any other: the one without smearing.
+    let lif = lithium_fluoride();
+    let respond = |smearing| {
+        let mut opts = smeared(2, 0.02);
+        opts.pbc.as_mut().unwrap().smearing = smearing;
+        pm7_rs::born_and_dielectric(&lif, &params("pm7"), &opts, &DfptOptions::default())
+            .unwrap()
+            .dielectric
+            .get(0, 0)
+    };
+    let gapped = respond(pm7_rs::pbc::Smearing::FermiDirac { width_ev: 0.02 });
+    let sharp = respond(pm7_rs::pbc::Smearing::None);
     assert!(
-        message.contains("partially occupied") && message.contains("q != 0"),
-        "the refusal must say what is wrong and what to do instead: {message}"
+        gapped > 1.2 && (gapped - sharp).abs() < 1.0e-6,
+        "{gapped} {sharp}"
     );
-
-    // The same everything, away from the zone centre, where the missing term vanishes.
-    solve(&smeared(3), [1.0 / 3.0, 0.0, 0.0])
-        .expect("q != 0 is complete for a partially occupied cell and must not be refused");
-
-    // 4x4x4: the same structure, now with a 2.6 eV gap, so the smearing leaves the occupations
-    // integral and the zone centre is a zone centre like any other.
-    solve(&smeared(4), [0.0; 3])
-        .expect("smearing that leaves the occupations integral must not be refused");
 }

@@ -6,7 +6,9 @@
 //! a `Lattice="..."` key — which is what ASE writes — or from `--cell`, which overrides it. Without
 //! either, every mode runs molecular and the periodic-only ones say so rather than inventing a box.
 
-use pm7_rs::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
+use pm7_rs::constants::{
+    ANGSTROM_TO_BOHR, AU_DIPOLE_TO_DEBYE, BOHR_TO_ANGSTROM, EV_TO_HARTREE, HARTREE_TO_EV,
+};
 use pm7_rs::{
     analytic_stress, band_structure, closed_form_gradient, force_constants, optimize, run_dandc,
     run_pm7, Cell, DandcOptions, KMesh, Molecule, OptOptions, PbcMode, PbcOptions, Pm7Method,
@@ -43,11 +45,9 @@ struct Cli {
     /// Whether to ask if the converged SCF solution is a minimum, and escape it if not.
     stability: pm7_rs::stability::ScfStability,
     exchange_cutoff: Option<(f64, f64)>,
-    cell: Option<Cell>,
-    /// The full 3x3 lattice, kept only when `--cell` was given all nine numbers. `--pbc` selects
-    /// among three lattice vectors, so it needs all three; three or six numbers have already
-    /// committed to a leading pattern.
-    cell_rows: Option<[[f64; 3]; 3]>,
+    /// The vectors of `--cell`, one to three, in Ångström. `--pbc` selects among three of them, so it needs all
+    /// three; three or six numbers have already committed to a leading pattern.
+    cell_rows: Option<Vec<[f64; 3]>>,
     /// `--pbc TFT`: which lattice directions are periodic, in the user's axis order.
     pbc: Option<[bool; 3]>,
     /// Where a charged species' reported dipole is measured from. Present on the Python CLI since
@@ -106,13 +106,24 @@ fn run() -> pm7_rs::Result<()> {
 
     // The file may itself carry `pbc="T F T"`, in which case the parser has already rotated the
     // lattice vectors and hands back the rotation it used.
-    let (mut molecule, mut axes) = Molecule::from_xyz_file_with_axes(&cli.path, cli.charge)?;
-    if let Some(cell) = cli.cell {
-        molecule = molecule.with_cell(cell);
-        axes = pm7_rs::AxisRotation::IDENTITY;
+    let mut text = std::fs::read_to_string(&cli.path)?;
+    let of_the_flags = match cli.pbc {
+        Some(pbc) => Some(apply_pbc_flag(&cli, &text, pbc)?),
+        None => match cli.cell_rows.as_deref() {
+            Some(rows) => Some((
+                Some(Cell::from_angstrom_rows(rows)?),
+                pm7_rs::AxisRotation::IDENTITY,
+            )),
+            None => None,
+        },
+    };
+    if cli.pbc.is_some() {
+        // The flag decides which of the vectors count, so the others need not be valid ones.
+        text = without_lattice(&text);
     }
-    if let Some(pbc) = cli.pbc {
-        let (cell, rotation) = apply_pbc_flag(&cli, &molecule, pbc)?;
+    let (mut molecule, mut axes) = Molecule::from_xyz_str_with_axes(&text, cli.charge)?;
+    warn_of_what_was_not_read(&cli.path, molecule.atoms.len());
+    if let Some((cell, rotation)) = of_the_flags {
         molecule.cell = cell;
         axes = rotation;
     }
@@ -131,10 +142,17 @@ fn run() -> pm7_rs::Result<()> {
     // a `Cli` field cannot distinguish "not given" from "given as the default".
     let seen: Vec<String> = args[3..]
         .iter()
-        .filter(|a| a.starts_with("--"))
-        .cloned()
+        .filter(|a| a.starts_with("--") || *a == "-o")
+        .map(|a| if a == "-o" { "--output" } else { a }.to_owned())
         .collect();
     validate_flags(&cli.mode, &seen, molecule.cell.is_some())?;
+    if seen.iter().any(|f| f == "--kshift") && cli.kpoints.is_none() {
+        return Err(pm7_rs::Pm7Error::InvalidInput(
+            "`--kshift` moves a mesh, and no `--kpoints` were given; use `--kpoints 1 1 1` for a \
+             single shifted point"
+                .into(),
+        ));
+    }
     let parameters = Pm7Parameters::method(cli.method)?;
     let pbc = molecule.cell.map(|_| PbcOptions {
         mode: cli.pbc_mode,
@@ -164,6 +182,12 @@ fn run() -> pm7_rs::Result<()> {
         reference: cli.reference,
         dipole_origin: cli.dipole_origin,
         p_tol: cli.scf_tolerance.unwrap_or(Pm7Options::default().p_tol),
+        // The energy criterion follows the density one, as `scf_tolerance=` has it in Python.
+        e_tol: cli
+            .scf_tolerance
+            .map_or(Pm7Options::default().e_tol, |tol| {
+                tol * 1.0e-2 * EV_TO_HARTREE
+            }),
         max_scf: cli.max_scf.unwrap_or(Pm7Options::default().max_scf),
         cphf_max_iterations: cli
             .cphf_max_iterations
@@ -203,8 +227,8 @@ fn run() -> pm7_rs::Result<()> {
 const MODE_FLAGS: &[(&str, &[&str])] = &[
     ("energy", &["--dandc"]),
     ("charges", &["--dandc"]),
-    ("gradient", &[]),
-    ("forces", &[]),
+    ("gradient", &["--dandc"]),
+    ("forces", &["--dandc"]),
     ("stress", &[]),
     (
         "optimize",
@@ -236,10 +260,7 @@ const MODE_FLAGS: &[(&str, &[&str])] = &[
     ("dfpt", &["--qpoints", "--lo-to"]),
     ("born", &["--lo-to"]),
     ("bands", &["--qpoints"]),
-    (
-        "dielectric",
-        &["--slab-thickness", "--wire-cross-section", "--lo-to"],
-    ),
+    ("dielectric", &["--slab-thickness", "--wire-cross-section"]),
 ];
 
 /// Flags every mode reads, so they never need naming per mode.
@@ -295,6 +316,19 @@ fn validate_flags(mode: &str, seen: &[String], periodic: bool) -> pm7_rs::Result
                 .into(),
         ));
     }
+    let given = |name: &str| seen.iter().any(|f| f == name);
+    if given("--dandc") {
+        for (flag, missing) in [
+            ("--dipole-origin", "no dipole is reported"),
+            ("--cphf-max-iterations", "no orbital response is solved"),
+        ] {
+            if given(flag) {
+                return Err(pm7_rs::Pm7Error::InvalidInput(format!(
+                    "divide and conquer: {missing}, so `{flag}` is not used; leave it out"
+                )));
+            }
+        }
+    }
     for flag in seen {
         if GENERAL_FLAGS.contains(&flag.as_str()) || allowed.contains(&flag.as_str()) {
             continue;
@@ -336,46 +370,16 @@ fn energy(
     options: &Pm7Options,
 ) -> pm7_rs::Result<()> {
     // Divide and conquer is a different driver, not a flag on the SCF, so it branches here.
-    if let Some(buffer) = cli.dandc {
-        let dandc = DandcOptions {
-            buffer: buffer * ANGSTROM_TO_BOHR,
-            ..DandcOptions::default()
-        };
-        let result = run_dandc(molecule, parameters, options, &dandc)?;
-        if cli.json {
-            println!(
-                "{{\"method\":\"{}\",\"electronic_ev\":{:.12},\"fermi_ev\":{:.12},\
-                 \"subsystems\":{},\"largest_subsystem\":{},\"iterations\":{},\"converged\":{}}}",
-                cli.method,
-                result.electronic_ev,
-                result.fermi_ev,
-                result.subsystems,
-                result.largest_subsystem,
-                result.iterations,
-                result.converged
-            );
-        } else {
-            println!("method: {} (divide and conquer)", cli.method);
-            println!("electronic energy: {:.12} eV", result.electronic_ev);
-            println!("Fermi level: {:.12} eV", result.fermi_ev);
-            println!(
-                "subsystems: {} (largest {} atoms)",
-                result.subsystems, result.largest_subsystem
-            );
-            println!(
-                "converged: {} after {} iterations",
-                result.converged, result.iterations
-            );
-        }
-        return Ok(());
+    if let Some(dandc) = dandc_options(cli) {
+        return energy_dandc(cli, molecule, parameters, options, &dandc);
     }
 
     let result = run_pm7(molecule, parameters, options)?;
     if cli.json {
         let mut fields = format!(
-            "\"method\":\"{}\",\"energy_ev\":{:.12},\"heat_of_formation_kcal\":{:.12},\"charges\":[{}]",
+            "\"method\":\"{}\",{},\"heat_of_formation_kcal\":{:.12},\"charges\":[{}]",
             cli.method,
-            result.total_ev,
+            in_both("energy_ev", result.total_ev),
             result.heat_of_formation_kcal,
             result
                 .charges
@@ -384,43 +388,33 @@ fn energy(
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        for (name, v) in [
+            ("dipole", result.dipole.total()),
+            ("dipole_point_charge", result.dipole.point_charge),
+            ("dipole_sp_hybrid", result.dipole.sp_hybrid),
+            ("dipole_pd_hybrid", result.dipole.pd_hybrid),
+        ] {
+            fields.push_str(&format!(
+                ",\"{name}_debye\":[{}],\"{name}_e_bohr\":[{}]",
+                json_list(&(v * AU_DIPOLE_TO_DEBYE).to_array()),
+                json_list(&v.to_array())
+            ));
+        }
         fields.push_str(&format!(
-            ",\"dipole_debye\":[{:.12},{:.12},{:.12}]\
-             ,\"dipole_point_charge_debye\":[{:.12},{:.12},{:.12}]\
-             ,\"dipole_sp_hybrid_debye\":[{:.12},{:.12},{:.12}]\
-             ,\"dipole_pd_hybrid_debye\":[{:.12},{:.12},{:.12}]\
-             ,\"orbital_source\":\"{}\"",
-            result.dipole_debye.x,
-            result.dipole_debye.y,
-            result.dipole_debye.z,
-            result.dipole.point_charge.x,
-            result.dipole.point_charge.y,
-            result.dipole.point_charge.z,
-            result.dipole.sp_hybrid.x,
-            result.dipole.sp_hybrid.y,
-            result.dipole.sp_hybrid.z,
-            result.dipole.pd_hybrid.x,
-            result.dipole.pd_hybrid.y,
-            result.dipole.pd_hybrid.z,
-            result.orbital_source.as_str(),
+            ",\"orbital_source\":\"{}\"",
+            result.orbital_source.as_str()
         ));
-        if let Some(e) = result.homo_ev {
-            fields.push_str(&format!(",\"homo_ev\":{e:.12}"));
-        }
-        if let Some(e) = result.lumo_ev {
-            fields.push_str(&format!(",\"lumo_ev\":{e:.12}"));
-        }
-        if let Some(e) = result.homo_ev_beta {
-            fields.push_str(&format!(",\"homo_ev_beta\":{e:.12}"));
-        }
-        if let Some(e) = result.lumo_ev_beta {
-            fields.push_str(&format!(",\"lumo_ev_beta\":{e:.12}"));
-        }
-        if let Some(e) = result.gap_ev() {
-            fields.push_str(&format!(",\"gap_ev\":{e:.12}"));
-        }
-        if let Some(e) = result.field_ev {
-            fields.push_str(&format!(",\"field_ev\":{e:.12}"));
+        for (key, value) in [
+            ("homo_ev", result.homo_ev),
+            ("lumo_ev", result.lumo_ev),
+            ("homo_ev_beta", result.homo_ev_beta),
+            ("lumo_ev_beta", result.lumo_ev_beta),
+            ("gap_ev", result.gap_ev()),
+            ("field_ev", result.field_ev),
+        ] {
+            if let Some(value) = value {
+                fields.push_str(&format!(",{}", in_both(key, value)));
+            }
         }
         if let Some(s2) = result.spin_squared() {
             fields.push_str(&format!(",\"spin_squared\":{s2:.12}"));
@@ -429,40 +423,45 @@ fn energy(
             fields.push_str(&format!(",\"n_kpoints\":{n}"));
         }
         if let Some(e) = result.fermi_ev {
-            fields.push_str(&format!(",\"fermi_ev\":{e:.12}"));
+            fields.push_str(&format!(",{}", in_both("fermi_ev", e)));
         }
         if let Some(e) = result.entropy_ev {
-            fields.push_str(&format!(",\"entropy_ev\":{e:.12}"));
             fields.push_str(&format!(
-                ",\"free_energy_ev\":{:.12}",
-                result.free_energy_ev()
+                ",{},{}",
+                in_both("entropy_ev", e),
+                in_both("free_energy_ev", result.free_energy_ev())
             ));
+        }
+        if let Some(found) = &result.stability {
+            fields.push_str(&stability_json(found));
         }
         println!("{{{fields}}}");
     } else {
         println!("method: {}", cli.method);
-        println!("total energy: {:.12} eV", result.total_ev);
+        println!("total energy: {:.12} Hartree", result.total_hartree());
         println!(
             "heat of formation: {:.12} kcal/mol",
             result.heat_of_formation_kcal
         );
         println!("SCF iterations: {}", result.iterations);
+        let dipole = result.dipole_e_bohr();
         println!(
-            "dipole: {:.6} {:.6} {:.6} Debye  (|mu| = {:.6})",
-            result.dipole_debye.x,
-            result.dipole_debye.y,
-            result.dipole_debye.z,
-            result.dipole_magnitude
+            "dipole: {:.6} {:.6} {:.6} e*Bohr  (|mu| = {:.6})",
+            dipole.x,
+            dipole.y,
+            dipole.z,
+            dipole.norm()
         );
-        if let (Some(homo), Some(lumo)) = (result.homo_ev, result.lumo_ev) {
+        if let (Some(homo), Some(lumo)) = (result.homo_hartree(), result.lumo_hartree()) {
             println!(
-                "HOMO / LUMO: {homo:.6} / {lumo:.6} eV  (gap {:.6} eV, from the {} orbitals)",
-                result.gap_ev().unwrap_or(f64::NAN),
+                "HOMO / LUMO: {homo:.6} / {lumo:.6} Hartree  (gap {:.6} Hartree, from the {} \
+                 orbitals)",
+                result.gap_hartree().unwrap_or(f64::NAN),
                 result.orbital_source.as_str()
             );
         }
-        if let Some(e) = result.field_ev {
-            println!("external-field energy: {e:.12} eV");
+        if let Some(e) = result.field_hartree() {
+            println!("external-field energy: {e:.12} Hartree");
         }
         if let Some(s2) = result.spin_squared() {
             // MOPAC's `(SZ)` / `(S**2)` pair. Printed together because the gap between them is
@@ -478,29 +477,142 @@ fn energy(
         if let Some(n) = result.n_kpoints {
             println!("k points (after time-reversal folding): {n}");
         }
-        if let Some(e) = result.fermi_ev {
-            println!("Fermi level: {e:.12} eV");
+        if let Some(e) = result.fermi_hartree() {
+            println!("Fermi level: {e:.12} Hartree");
         }
-        if let Some(e) = result.entropy_ev {
-            println!("entropy contribution -TS: {e:.12} eV");
+        if let Some(e) = result.entropy_hartree() {
+            println!("entropy contribution -TS: {e:.12} Hartree");
             // The electronic (Mermin) free energy, which is what the forces differentiate under
             // smearing. Not a thermochemical Gibbs energy; this program derives no thermochemistry
             // from its frequencies.
             println!(
-                "electronic free energy E-TS: {:.12} eV",
-                result.free_energy_ev()
+                "electronic free energy E-TS: {:.12} Hartree",
+                result.free_energy_hartree()
             );
         }
-        if cli.mode == "charges" {
-            for (atom, charge) in molecule.atoms.iter().zip(&result.charges) {
-                println!(
-                    "{} {charge:+.8}",
-                    pm7_rs::z_to_symbol(atom.z).unwrap_or("X")
-                );
-            }
+        if let Some(found) = &result.stability {
+            print_stability(found);
         }
+        print_charges(cli, molecule, &result.charges);
     }
     Ok(())
+}
+
+/// The divide-and-conquer driver's settings, when `--dandc` asked for it.
+fn dandc_options(cli: &Cli) -> Option<DandcOptions> {
+    let defaults = DandcOptions::default();
+    if let Some(buffer) = cli.dandc.filter(|&b| b > 0.0 && b * ANGSTROM_TO_BOHR < 9.0) {
+        if std::env::var_os("PM7_QUIET").is_none() {
+            eprintln!(
+                "pm7-rs: a divide-and-conquer buffer of {buffer} Angstrom is too short for a useful \
+                 answer. Set PM7_QUIET to silence this."
+            );
+        }
+    }
+    cli.dandc.map(|buffer| DandcOptions {
+        buffer: buffer * ANGSTROM_TO_BOHR,
+        max_scf: cli.max_scf.unwrap_or(defaults.max_scf),
+        p_tol: cli.scf_tolerance.unwrap_or(defaults.p_tol),
+        ..defaults
+    })
+}
+
+/// `energy` and `charges` under `--dandc`.
+fn energy_dandc(
+    cli: &Cli,
+    molecule: &Molecule,
+    parameters: &Pm7Parameters,
+    options: &Pm7Options,
+    dandc: &DandcOptions,
+) -> pm7_rs::Result<()> {
+    let result = run_dandc(molecule, parameters, options, dandc)?;
+    let derivatives = pm7_rs::dandc::dandc_derivatives(molecule, parameters, options, &result)?;
+    let energy_ev = derivatives.energy_ev;
+    let heat = pm7_rs::scf::heat_of_formation_from_total(molecule, parameters, options, energy_ev)?;
+    let charges = pm7_rs::dandc::mulliken_charges(molecule, parameters, &result.density)?;
+    if cli.json {
+        println!(
+            "{{\"method\":\"{}\",{},\"heat_of_formation_kcal\":{heat:.12},\
+             \"charges\":[{}],{},{},{},{},\"subsystems\":{},\
+             \"largest_subsystem\":{},\"iterations\":{},\"converged\":{}}}",
+            cli.method,
+            in_both("energy_ev", energy_ev),
+            json_list(&charges),
+            in_both("electronic_ev", result.electronic_ev),
+            in_both("fermi_ev", result.fermi_ev),
+            in_both("entropy_ev", result.entropy_ev),
+            in_both("free_energy_ev", derivatives.free_energy_ev),
+            result.subsystems,
+            result.largest_subsystem,
+            result.iterations,
+            result.converged
+        );
+        return Ok(());
+    }
+    println!("method: {} (divide and conquer)", cli.method);
+    println!("total energy: {:.12} Hartree", derivatives.energy_hartree());
+    println!("heat of formation: {heat:.12} kcal/mol");
+    println!(
+        "electronic energy: {:.12} Hartree",
+        result.electronic_hartree()
+    );
+    println!("Fermi level: {:.12} Hartree", result.fermi_hartree());
+    println!(
+        "subsystems: {} (largest {} atoms)",
+        result.subsystems, result.largest_subsystem
+    );
+    println!(
+        "converged: {} after {} iterations",
+        result.converged, result.iterations
+    );
+    print_charges(cli, molecule, &charges);
+    Ok(())
+}
+
+/// Mode `charges` lists them; `energy` does not.
+fn print_charges(cli: &Cli, molecule: &Molecule, charges: &[f64]) {
+    if cli.mode != "charges" {
+        return;
+    }
+    for (atom, charge) in molecule.atoms.iter().zip(charges) {
+        let symbol = pm7_rs::z_to_symbol(atom.z).unwrap_or("X");
+        println!("{symbol} {charge:+.8}");
+    }
+}
+
+/// `,"stability":{...}`, to follow the other fields of a JSON object.
+fn stability_json(found: &pm7_rs::stability::Stability) -> String {
+    let number = |key: &str, v: Option<f64>| match v {
+        Some(v) => in_both(key, v),
+        None => format!("\"{key}\":null,\"{}\":null", key.replace("_ev", "_hartree")),
+    };
+    format!(
+        ",\"stability\":{{{},{},\"unstable\":{},{}}}",
+        in_both("lowest_ev", found.lowest_ev),
+        number("lowest_triplet_ev", found.lowest_triplet_ev),
+        found.unstable,
+        number("lowered_ev", found.lowered_ev)
+    )
+}
+
+fn print_stability(found: &pm7_rs::stability::Stability) {
+    let triplet = found
+        .lowest_triplet_hartree()
+        .map_or(String::new(), |value| {
+            format!(", {value:.6} Hartree when the spins may differ")
+        });
+    println!(
+        "SCF stability: {} (lowest orbital-Hessian eigenvalue {:.6} Hartree{triplet})",
+        if found.unstable {
+            "NOT a minimum"
+        } else {
+            "a minimum"
+        },
+        found.lowest_hartree()
+    );
+    if let Some(lowered) = found.lowered_hartree() {
+        println!("following the instability lowered the energy by {lowered:.6} Hartree");
+    }
 }
 
 /// `gradient` prints `dE/dR`; `forces` prints its negation.
@@ -514,28 +626,49 @@ fn gradient(
     parameters: &Pm7Parameters,
     options: &Pm7Options,
 ) -> pm7_rs::Result<()> {
-    let result = closed_form_gradient(molecule, parameters, options)?;
+    let (gradient, energy_ev, stability) = match dandc_options(cli) {
+        None => {
+            let result = closed_form_gradient(molecule, parameters, options)?;
+            (result.gradient, result.energy_ev, result.scf.stability)
+        }
+        Some(dandc) => {
+            let result = run_dandc(molecule, parameters, options, &dandc)?;
+            let out = pm7_rs::dandc::dandc_derivatives(molecule, parameters, options, &result)?;
+            (out.gradient, out.energy_ev, None)
+        }
+    };
     let sign = if cli.mode == "forces" { -1.0 } else { 1.0 };
     if cli.json {
-        let rows: Vec<String> = result
-            .gradient
+        let largest = gradient
             .iter()
-            .map(|v| format!("[{:.12},{:.12},{:.12}]", sign * v.x, sign * v.y, sign * v.z))
-            .collect();
-        let key = if cli.mode == "forces" {
-            "forces_ev_per_bohr"
+            .flat_map(|v| [v.x, v.y, v.z])
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let rows = |unit: f64| {
+            let row =
+                |v: &pm7_rs::Vec3| format!("[{}]", json_list(&(*v * (sign * unit)).to_array()));
+            gradient.iter().map(row).collect::<Vec<_>>().join(",")
+        };
+        let name = if cli.mode == "forces" {
+            "forces"
         } else {
-            "gradient_ev_per_bohr"
+            "gradient"
         };
         println!(
-            "{{\"{key}\":[{}],\"energy_ev\":{:.12},\"max_gradient_ev_per_bohr\":{:.12}}}",
-            rows.join(","),
-            result.energy_ev,
-            result.max_gradient
+            "{{\"{name}_ev_per_bohr\":[{}],\"{name}_hartree_per_bohr\":[{}],{},\
+             \"max_gradient_ev_per_bohr\":{:.12},\"max_gradient_hartree_per_bohr\":{largest:.12}{}}}",
+            rows(HARTREE_TO_EV),
+            rows(1.0),
+            in_both("energy_ev", energy_ev),
+            largest * HARTREE_TO_EV,
+            stability.as_ref().map_or(String::new(), stability_json)
         );
         return Ok(());
     }
-    for vector in result.gradient {
+    if let Some(found) = &stability {
+        print_stability(found);
+    }
+    name_the_unit(&format!("{} in Hartree/Bohr", cli.mode));
+    for vector in gradient {
         println!(
             "{:.12} {:.12} {:.12}",
             sign * vector.x,
@@ -546,7 +679,14 @@ fn gradient(
     Ok(())
 }
 
-/// The analytic Cartesian Hessian, `3N x 3N`, in eV/Bohr².
+/// The unit of a screen that is nothing but numbers, on stderr so that a script still reads numbers.
+fn name_the_unit(what: &str) {
+    if std::env::var_os("PM7_QUIET").is_none() {
+        eprintln!("pm7-rs: {what}");
+    }
+}
+
+/// The analytic Cartesian Hessian, `3N x 3N`, in Hartree/Bohr².
 fn hessian(
     cli: &Cli,
     molecule: &Molecule,
@@ -555,8 +695,13 @@ fn hessian(
 ) -> pm7_rs::Result<()> {
     let h = pm7_rs::analytic_hessian(molecule, parameters, options, 1.0e-3)?;
     if cli.json {
-        println!("{{\"hessian_ev_per_bohr2\": {}}}", json_matrix(&h));
+        println!(
+            "{{\"hessian_ev_per_bohr2\": {}, \"hessian_hartree_per_bohr2\": {}}}",
+            json_matrix(&h, HARTREE_TO_EV),
+            json_matrix(&h, 1.0)
+        );
     } else {
+        name_the_unit("hessian in Hartree/Bohr^2");
         for i in 0..h.rows {
             let row: Vec<String> = (0..h.cols).map(|j| format!("{:.12}", h[(i, j)])).collect();
             println!("{}", row.join(" "));
@@ -641,7 +786,7 @@ fn dfpt(
         let out =
             pm7_rs::dfpt::dynamical_matrix_dfpt(molecule, parameters, options, *q, &settings)?;
         let split = match &non_analytic {
-            Some((term, q_hat)) if q.iter().all(|c| c.abs() <= 1.0e-12) => {
+            Some((term, q_hat)) if is_zone_centre(q) => {
                 Some(out.frequencies_cm_lo_to(term, *q_hat)?)
             }
             _ => None,
@@ -718,6 +863,15 @@ fn born(
         options,
         &pm7_rs::dfpt::DfptOptions::default(),
     )?;
+    // The real part: the non-analytic term is real for a real direction.
+    let lo_to = match cli.lo_to {
+        None => None,
+        Some(direction) => {
+            let matrix = out.non_analytic()?.matrix(direction)?;
+            let row = |i| (0..matrix.n).map(|j| matrix.get(i, j).0).collect();
+            Some((0..matrix.n).map(row).collect::<Vec<Vec<f64>>>())
+        }
+    };
     if cli.json {
         let charges: Vec<String> = out.born.iter().map(json_mat3).collect();
         print!(
@@ -729,18 +883,19 @@ fn born(
             out.acoustic_residual(),
             out.volume_bohr3
         );
-        if let (Some(q), Ok(na)) = (cli.lo_to, out.non_analytic()) {
-            let matrix = na.matrix(q)?;
-            let mut rows = Vec::with_capacity(matrix.n);
-            for i in 0..matrix.n {
-                let row: Vec<String> = (0..matrix.n)
-                    .map(|j| format!("{:.12}", matrix.get(i, j).0))
-                    .collect();
-                rows.push(format!("[{}]", row.join(", ")));
-            }
+        if let Some(rows) = &lo_to {
+            let listed = |unit: f64| {
+                let row = |r: &Vec<f64>| {
+                    let scaled: Vec<f64> = r.iter().map(|v| v * unit).collect();
+                    format!("[{}]", json_list(&scaled))
+                };
+                rows.iter().map(row).collect::<Vec<_>>().join(", ")
+            };
             print!(
-                ", \"lo_to_force_constants_ev_per_bohr2\": [{}]",
-                rows.join(", ")
+                ", \"lo_to_force_constants_ev_per_bohr2\": [{}], \
+                 \"lo_to_force_constants_hartree_per_bohr2\": [{}]",
+                listed(HARTREE_TO_EV),
+                listed(1.0)
             );
         }
         println!("}}");
@@ -768,7 +923,9 @@ fn born(
                 );
             }
         } else {
-            println!("dielectric tensor: not defined without a 3-D cell; raw d(mu)/d(f):");
+            println!(
+                "dielectric tensor: not defined without a 3-D cell; raw d(mu)/d(f) in Bohr^3:"
+            );
             for a in 0..3 {
                 println!(
                     "  {:12.6e} {:12.6e} {:12.6e}",
@@ -776,6 +933,13 @@ fn born(
                     out.polarizability.get(a, 1),
                     out.polarizability.get(a, 2)
                 );
+            }
+        }
+        if let Some(rows) = &lo_to {
+            println!("LO-TO force constants along the given direction (Hartree/Bohr^2)");
+            for row in rows {
+                let texts: Vec<String> = row.iter().map(|v| format!("{v:12.6}")).collect();
+                println!("  {}", texts.join(" "));
             }
         }
     }
@@ -904,11 +1068,33 @@ fn json_mat3(m: &pm7_rs::math::Mat3) -> String {
     format!("[{}]", rows.join(", "))
 }
 
-/// A real matrix as a JSON array of arrays.
-fn json_matrix(m: &pm7_rs::Matrix) -> String {
+/// Hartree to eV.
+fn in_ev(energies: &[f64]) -> Vec<f64> {
+    energies.iter().map(|e| e * HARTREE_TO_EV).collect()
+}
+
+/// `"key":value,` in eV and the same in Hartree, under the key with `_hartree` for `_ev`.
+fn in_both(key: &str, value_ev: f64) -> String {
+    format!(
+        "\"{key}\":{value_ev:.12},\"{}\":{:.12}",
+        key.replace("_ev", "_hartree"),
+        value_ev * EV_TO_HARTREE
+    )
+}
+
+/// A list of numbers as the inside of a JSON array.
+fn json_list(values: &[f64]) -> String {
+    let texts: Vec<String> = values.iter().map(|v| format!("{v:.12}")).collect();
+    texts.join(",")
+}
+
+/// A real matrix, times `unit`, as a JSON array of arrays.
+fn json_matrix(m: &pm7_rs::Matrix, unit: f64) -> String {
     let rows: Vec<String> = (0..m.rows)
         .map(|i| {
-            let row: Vec<String> = (0..m.cols).map(|j| format!("{:.12}", m[(i, j)])).collect();
+            let row: Vec<String> = (0..m.cols)
+                .map(|j| format!("{:.12}", unit * m[(i, j)]))
+                .collect();
             format!("[{}]", row.join(", "))
         })
         .collect();
@@ -935,22 +1121,37 @@ fn stress(
         s.get(0, 1),
     ];
     if cli.json {
+        // What a stress is per depends on what repeats: a volume, an area or a length. Earlier versions
+        // called all three by the name of the first.
+        let per = ["", "", "2", "3"][molecule.cell.map_or(3, |c| c.dim())];
+        let in_ev = json_list(&voigt.map(|v| v * HARTREE_TO_EV));
+        let old_name = if per == "3" {
+            String::new()
+        } else {
+            format!(",\"stress_ev_per_bohr3\":[{in_ev}]")
+        };
         let mut fields = format!(
-            "\"energy_ev\":{:.12},\"stress_ev_per_bohr3\":[{}]",
-            scf.total_ev,
-            voigt
-                .iter()
-                .map(|v| format!("{v:.12}"))
-                .collect::<Vec<_>>()
-                .join(",")
+            "{},\"stress_ev_per_bohr{per}\":[{in_ev}]{old_name},\"stress_hartree_per_bohr{per}\":[{}]",
+            in_both("energy_ev", scf.total_ev),
+            // A stress is a few 1e-5 of the atomic unit, so it gets more places.
+            voigt.map(|v| format!("{v:.15}")).join(",")
         );
         if let Some(p) = result.pressure_gpa(molecule) {
-            fields.push_str(&format!(",\"pressure_gpa\":{p:.12}"));
+            fields.push_str(&format!(
+                ",\"pressure_gpa\":{p:.12},\"pressure_hartree_per_bohr3\":{:.15}",
+                result.pressure()
+            ));
+        }
+        if let Some(found) = &scf.stability {
+            fields.push_str(&stability_json(found));
         }
         println!("{{{fields}}}");
     } else {
-        println!("total energy: {:.12} eV", scf.total_ev);
-        println!("stress tensor (eV/Bohr^{}):", molecule.cell.unwrap().dim());
+        println!("total energy: {:.12} Hartree", scf.total_hartree());
+        println!(
+            "stress tensor (Hartree/Bohr^{}):",
+            molecule.cell.unwrap().dim()
+        );
         for i in 0..3 {
             println!(
                 "  {:>16.12} {:>16.12} {:>16.12}",
@@ -963,13 +1164,19 @@ fn stress(
             "Voigt [xx yy zz yz xz xy]: {}",
             voigt
                 .iter()
-                .map(|v| format!("{v:.9}"))
+                .map(|v| format!("{v:.12}"))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
         match result.pressure_gpa(molecule) {
-            Some(p) => println!("pressure: {p:.9} GPa"),
+            Some(p) => println!(
+                "pressure: {:.12} Hartree/Bohr^3  ({p:.9} GPa)",
+                result.pressure()
+            ),
             None => println!("pressure: n/a (a pressure needs a volume, so 3-D only)"),
+        }
+        if let Some(found) = &scf.stability {
+            print_stability(found);
         }
     }
     Ok(())
@@ -985,11 +1192,15 @@ fn optimise(
     // exactly the workload linear scaling is for -- and it was the one driver `--dandc` could not
     // reach, because `optimise` went straight to the exact gradient.
     let defaults = OptOptions::default();
+    if cli.stress_tol.is_some() && !cli.opt_cell {
+        return Err(pm7_rs::Pm7Error::InvalidInput(
+            "--stress-tol is the convergence of the lattice, and the cell is not relaxed: add \
+             --opt-cell or drop it"
+                .into(),
+        ));
+    }
     let opt = OptOptions {
-        dandc: cli.dandc.map(|buffer| DandcOptions {
-            buffer: buffer * ANGSTROM_TO_BOHR,
-            ..DandcOptions::default()
-        }),
+        dandc: dandc_options(cli),
         // Through 0.2.2 every one of these was `OptOptions::default()` at both call sites, so a
         // run that needed a tighter convergence or more iterations had no way to say so from
         // either command line.
@@ -1004,21 +1215,18 @@ fn optimise(
         ..defaults
     };
     let result = optimize(molecule, parameters, options, &opt)?;
-    let a0 = BOHR_TO_ANGSTROM;
+    let stability = result.scf.as_ref().and_then(|scf| scf.stability.as_ref());
     if cli.json {
-        let positions: Vec<String> = result
-            .molecule
-            .atoms
-            .iter()
-            .map(|a| {
-                format!(
-                    "[{:.12},{:.12},{:.12}]",
-                    a.position.x * a0,
-                    a.position.y * a0,
-                    a.position.z * a0
-                )
-            })
-            .collect();
+        let positions = |unit: f64| {
+            let row =
+                |a: &pm7_rs::Atom| format!("[{}]", json_list(&(a.position * unit).to_array()));
+            let rows: Vec<String> = result.molecule.atoms.iter().map(row).collect();
+            rows.join(",")
+        };
+        let max_gradient = result
+            .trajectory
+            .last()
+            .map_or(f64::NAN, |s| s.max_gradient);
         let numbers: Vec<String> = result
             .molecule
             .atoms
@@ -1026,35 +1234,41 @@ fn optimise(
             .map(|a| a.z.to_string())
             .collect();
         let mut fields = format!(
-            "\"converged\":{},\"iterations\":{},\"energy_ev\":{:.12},\
+            "\"converged\":{},\"iterations\":{},{},\
              \"heat_of_formation_kcal\":{:.12},\"max_gradient_ev_per_bohr\":{:.12},\
-             \"driver\":\"{}\",\"numbers\":[{}],\"positions_angstrom\":[{}]",
+             \"max_gradient_hartree_per_bohr\":{max_gradient:.12},\
+             \"driver\":\"{}\",\"numbers\":[{}],\"positions_angstrom\":[{}],\
+             \"positions_bohr\":[{}]",
             result.converged,
             result.iterations,
-            result.energy_ev,
+            in_both("energy_ev", result.energy_ev),
             result.heat_of_formation_kcal,
-            result
-                .trajectory
-                .last()
-                .map(|s| s.max_gradient)
-                .unwrap_or(f64::NAN),
+            max_gradient * HARTREE_TO_EV,
             if cli.dandc.is_some() {
                 "divide-and-conquer"
             } else {
                 "exact"
             },
             numbers.join(","),
-            positions.join(",")
+            positions(BOHR_TO_ANGSTROM),
+            positions(1.0)
         );
         // A periodic relaxation has to say which cell the coordinates belong to, or the output
         // cannot be read back.
         if let Some(cell) = result.molecule.cell {
-            let rows: Vec<String> = cell
-                .completed_vectors()
-                .iter()
-                .map(|v| format!("[{:.12},{:.12},{:.12}]", v.x * a0, v.y * a0, v.z * a0))
-                .collect();
-            fields.push_str(&format!(",\"cell_angstrom\":[{}]", rows.join(",")));
+            let rows = |unit: f64| {
+                let row = |r: [f64; 3]| format!("[{}]", json_list(&r.map(|x| x * unit)));
+                cell.given_rows_angstrom().map(row).join(",")
+            };
+            fields.push_str(&format!(
+                ",\"cell_angstrom\":[{}],\"cell_bohr\":[{}],\"pbc\":{:?}",
+                rows(1.0),
+                rows(ANGSTROM_TO_BOHR),
+                cell.given_flags()
+            ));
+        }
+        if let Some(found) = stability {
+            fields.push_str(&stability_json(found));
         }
         println!("{{{fields}}}");
     } else {
@@ -1065,18 +1279,18 @@ fn optimise(
             "converged: {} after {} iterations",
             result.converged, result.iterations
         );
-        println!("energy: {:.12} eV", result.energy_ev);
+        println!("energy: {:.12} Hartree", result.energy_hartree());
         println!(
             "heat of formation: {:.12} kcal/mol",
             result.heat_of_formation_kcal
         );
         if let Some(step) = result.trajectory.last() {
-            println!("max gradient: {:.6e} eV/Bohr", step.max_gradient);
+            println!("max gradient: {:.6e} Hartree/Bohr", step.max_gradient);
             // Only with `--opt-cell`: without it there is no stress degree of freedom, and
             // printing the fixed-cell stress here would read as something the run was driving on.
             if cli.opt_cell {
                 println!(
-                    "max free stress: {:.6e} eV/Bohr^{}",
+                    "max free stress: {:.6e} Hartree/Bohr^{}",
                     step.max_stress,
                     molecule.cell.map(|c| c.dim()).unwrap_or(3)
                 );
@@ -1089,6 +1303,9 @@ fn optimise(
             println!();
             print!("{}", result.molecule.to_xyz_string("pm7-rs optimized"));
         }
+    }
+    if let (Some(found), false) = (stability, cli.json) {
+        print_stability(found);
     }
     if let Some(output) = &cli.opt_output {
         std::fs::write(output, result.molecule.to_xyz_string("pm7-rs optimized"))?;
@@ -1110,6 +1327,13 @@ fn frequencies(
             1.0e-3,
             cli.projection,
         )?;
+        if cli.json {
+            println!(
+                "{{\"frequencies_cm\":[{}]}}",
+                json_list(&modes.frequencies_cm)
+            );
+            return Ok(());
+        }
         for frequency in modes.frequencies_cm {
             println!("{frequency:.6}");
         }
@@ -1191,10 +1415,12 @@ fn orbitals(
         // energies, the gap, the AO labelling or either beta channel.
         let mut fields = format!(
             "\"orbital_source\":\"{}\",\"unrestricted\":{},\"n_occ\":{},\
-             \"mo_energies_ev\":[{}],\"occupations\":[{}],\"mo_coefficients\":[{}]",
+             \"mo_energies_ev\":[{}],\"mo_energies_hartree\":[{}],\"occupations\":[{}],\
+             \"mo_coefficients\":[{}]",
             result.orbital_source.as_str(),
             result.unrestricted,
             result.n_occ,
+            list(&result.mo_energies_ev()),
             list(&result.mo_energies),
             list(&occupations),
             matrix(&result.mo_coeff),
@@ -1209,11 +1435,15 @@ fn orbitals(
             ("entropy_ev", result.entropy_ev),
         ] {
             if let Some(v) = value {
-                fields.push_str(&format!(",\"{key}\":{v:.12}"));
+                fields.push_str(&format!(",{}", in_both(key, v)));
             }
         }
         if let Some(beta) = &result.mo_energies_beta {
-            fields.push_str(&format!(",\"mo_energies_beta_ev\":[{}]", list(beta)));
+            fields.push_str(&format!(
+                ",\"mo_energies_beta_ev\":[{}],\"mo_energies_beta_hartree\":[{}]",
+                list(&result.mo_energies_beta_ev().unwrap_or_default()),
+                list(beta)
+            ));
         }
         if let Some(occ) = result.occupations_beta() {
             fields.push_str(&format!(",\"occupations_beta\":[{}]", list(&occ)));
@@ -1240,16 +1470,22 @@ fn orbitals(
                 atoms.join(",")
             ));
         }
+        if let Some(found) = &result.stability {
+            fields.push_str(&stability_json(found));
+        }
         println!("{{{fields}}}");
     } else {
-        if let (Some(homo), Some(lumo)) = (result.homo_ev, result.lumo_ev) {
+        if let (Some(homo), Some(lumo)) = (result.homo_hartree(), result.lumo_hartree()) {
             println!(
-                "HOMO / LUMO: {homo:.6} / {lumo:.6} eV  (gap {:.6} eV)",
-                result.gap_ev().unwrap_or(f64::NAN)
+                "HOMO / LUMO: {homo:.6} / {lumo:.6} Hartree  (gap {:.6} Hartree)",
+                result.gap_hartree().unwrap_or(f64::NAN)
             );
         }
         println!("orbitals reported at: {}", result.orbital_source.as_str());
-        println!("{:>5} {:>6} {:>14}", "index", "occ", "energy (eV)");
+        if let Some(found) = &result.stability {
+            print_stability(found);
+        }
+        println!("{:>5} {:>6} {:>18}", "index", "occ", "energy (Hartree)");
         for (index, (energy, occupation)) in result.mo_energies.iter().zip(&occupations).enumerate()
         {
             let marker = if index + 1 == result.n_occ {
@@ -1259,22 +1495,26 @@ fn orbitals(
             } else {
                 ""
             };
-            println!("{index:5} {occupation:6.3} {energy:14.6}{marker}");
+            println!("{index:5} {occupation:6.3} {energy:18.8}{marker}");
         }
         // The beta channel used to print energies with a blank occupation column and no frontier
         // markers, although `occupations_beta`, `homo_ev_beta` and `lumo_ev_beta` all existed. An
         // open-shell run's SOMO is the interesting orbital and it was the one you could not see.
         if let Some(beta) = &result.mo_energies_beta {
             println!();
-            if let (Some(homo), Some(lumo)) = (result.homo_ev_beta, result.lumo_ev_beta) {
+            let frontier = (result.homo_beta_hartree(), result.lumo_beta_hartree());
+            if let (Some(homo), Some(lumo)) = frontier {
                 println!(
-                    "beta HOMO / LUMO: {homo:.6} / {lumo:.6} eV  (gap {:.6} eV)",
+                    "beta HOMO / LUMO: {homo:.6} / {lumo:.6} Hartree  (gap {:.6} Hartree)",
                     lumo - homo
                 );
             }
             let beta_occupations = result.occupations_beta().unwrap_or_default();
             let n_beta = result.n_occ_beta.unwrap_or(0);
-            println!("{:>5} {:>6} {:>14}   beta", "index", "occ", "energy (eV)");
+            println!(
+                "{:>5} {:>6} {:>18}   beta",
+                "index", "occ", "energy (Hartree)"
+            );
             for (index, energy) in beta.iter().enumerate() {
                 let occupation = beta_occupations.get(index).copied().unwrap_or(0.0);
                 let marker = if index + 1 == n_beta {
@@ -1284,20 +1524,20 @@ fn orbitals(
                 } else {
                     ""
                 };
-                println!("{index:5} {occupation:6.3} {energy:14.6}{marker}");
+                println!("{index:5} {occupation:6.3} {energy:18.8}{marker}");
             }
         }
-        if let Some(fermi) = result.fermi_ev {
-            println!("\nFermi level: {fermi:.6} eV");
+        if let Some(fermi) = result.fermi_hartree() {
+            println!("\nFermi level: {fermi:.6} Hartree");
         }
         // The occupation column above is an aufbau count over the Γ states of a converged k-mesh
         // Hamiltonian (see `Pm7Result::occupations`), which is the mesh's filling only when a gap
         // straddles the Fermi level. A non-zero entropy says it does not, and printing a column of
         // clean 2.000/0.000 next to a Fermi level that contradicts them is how a reader is misled.
-        if let Some(entropy) = result.entropy_ev {
+        if let Some(entropy) = result.entropy_hartree() {
             if entropy.abs() > 0.0 {
                 println!(
-                    "entropy contribution -TS: {entropy:.6} eV -- states are fractionally \
+                    "entropy contribution -TS: {entropy:.6e} Hartree -- states are fractionally \
                      occupied on the mesh, so the `occ` column above is a per-k band count and \
                      not this run's filling"
                 );
@@ -1314,6 +1554,15 @@ fn phonons(
     options: &Pm7Options,
 ) -> pm7_rs::Result<()> {
     require_cell(molecule, "phonons")?;
+    if cli.kpoints.is_some() {
+        return Err(pm7_rs::Pm7Error::InvalidInput(
+            "phonons take their Brillouin-zone sampling from `--supercell`, not `--kpoints`: the force \
+             constants come from the supercell's Gamma point, which is exactly the n1 x n2 x n3 mesh of \
+             the cell. Use --supercell N1 N2 N3 instead, or `dfpt`, which solves the response at each \
+             q directly and does take a k mesh."
+                .into(),
+        ));
+    }
     let mut fc = force_constants(molecule, parameters, options, cli.supercell)?;
     let residual = fc.acoustic_residual();
     if cli.acoustic_sum_rule {
@@ -1333,7 +1582,7 @@ fn phonons(
             let field = pm7_rs::dfpt::born_and_dielectric(
                 molecule,
                 parameters,
-                options,
+                &pm7_rs::hessian_pbc::supercell_sampling(molecule, options, cli.supercell),
                 &pm7_rs::dfpt::DfptOptions::default(),
             )?;
             Some((field.non_analytic()?, q_hat))
@@ -1341,7 +1590,7 @@ fn phonons(
     };
     let split_at = |q: &[f64; 3]| -> pm7_rs::Result<Option<Vec<f64>>> {
         match &non_analytic {
-            Some((term, q_hat)) if q.iter().all(|c| c.abs() <= 1.0e-12) => {
+            Some((term, q_hat)) if is_zone_centre(q) => {
                 Ok(Some(fc.frequencies_cm_lo_to(term, *q_hat)?))
             }
             _ => Ok(None),
@@ -1378,7 +1627,7 @@ fn phonons(
         // 2 1 2` should read back as `2 1 2`.
         let repeat = cli.axes.undo(cli.supercell);
         println!(
-            "{{\"supercell\":[{},{},{}],\"acoustic_residual\":{residual:.6e},\"qpoints\":[{}]}}",
+            "{{\"supercell\":[{},{},{}],\"acoustic_residual\":{residual:.6e},\"acoustic_residual_hartree_per_bohr2\":{residual:.6e},\"qpoints\":[{}]}}",
             repeat[0],
             repeat[1],
             repeat[2],
@@ -1389,7 +1638,7 @@ fn phonons(
         println!("supercell: {}x{}x{}", repeat[0], repeat[1], repeat[2]);
         // Reported whether or not it was projected out: it is the honest measure of how well the
         // force constants respect translational invariance, and projecting hides it.
-        println!("acoustic sum-rule residual: {residual:.6e} eV/Bohr^2");
+        println!("acoustic sum-rule residual: {residual:.6e} Hartree/Bohr^2");
         if cli.acoustic_sum_rule {
             println!("(acoustic sum rule projected out; --no-acoustic-sum-rule keeps the raw set)");
         } else {
@@ -1437,93 +1686,89 @@ fn bands(
     // The density and the Fermi level come from the sampling mesh; the path only asks the
     // converged Hamiltonian for its eigenvalues elsewhere. See `scf_pbc::band_structure`.
     let out = band_structure(molecule, parameters, options, &cli.qpoints)?;
-    let bands = out.energies;
-    let fermi = out.fermi_ev;
+    let beta = out.energies_beta.as_deref();
     if cli.json {
-        let rows: Vec<String> = cli
-            .qpoints
-            .iter()
-            .zip(&bands)
-            .map(|(q, e)| {
-                let k = cli.axes.undo(*q);
+        let row = |(index, q): (usize, &[f64; 3])| {
+            let k = cli.axes.undo(*q);
+            let beta = beta.map_or(String::new(), |b| {
                 format!(
-                    "{{\"k\":[{},{},{}],\"energies_ev\":[{}]}}",
-                    k[0],
-                    k[1],
-                    k[2],
-                    e.iter()
-                        .map(|v| format!("{v:.9}"))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    ",\"energies_beta_ev\":[{}],\"energies_beta_hartree\":[{}]",
+                    json_list(&in_ev(&b[index])),
+                    json_list(&b[index])
                 )
-            })
-            .collect();
+            });
+            format!(
+                "{{\"k\":[{},{},{}],\"energies_ev\":[{}],\"energies_hartree\":[{}]{beta}}}",
+                k[0],
+                k[1],
+                k[2],
+                json_list(&in_ev(&out.energies[index])),
+                json_list(&out.energies[index])
+            )
+        };
+        let rows: Vec<String> = cli.qpoints.iter().enumerate().map(row).collect();
         println!(
-            "{{\"fermi_ev\":{fermi:.12},\"bands\":[{}]}}",
+            "{{{},\"bands\":[{}]}}",
+            in_both("fermi_ev", out.fermi_ev),
             rows.join(",")
         );
-    } else {
-        println!("Fermi level (from the sampling mesh): {fermi:.9} eV");
-        for (q, e) in cli.qpoints.iter().zip(&bands) {
-            let k = cli.axes.undo(*q);
-            println!("k = ({:.6}, {:.6}, {:.6})", k[0], k[1], k[2]);
-            for v in e {
-                println!("  {v:14.8} eV");
+        return Ok(());
+    }
+    println!(
+        "Fermi level (from the sampling mesh): {:.9} Hartree",
+        out.fermi_hartree()
+    );
+    for (index, q) in cli.qpoints.iter().enumerate() {
+        let k = cli.axes.undo(*q);
+        println!("k = ({:.6}, {:.6}, {:.6})", k[0], k[1], k[2]);
+        for (band, v) in out.energies[index].iter().enumerate() {
+            match beta {
+                None => println!("  {v:14.8} Hartree"),
+                Some(b) => println!("  {v:14.8} Hartree  (beta {:14.8} Hartree)", b[index][band]),
             }
         }
     }
     Ok(())
 }
 
-/// Resolve `--pbc` against whichever lattice the run has, and say exactly which combinations are
-/// meaningful rather than letting precedence decide.
+/// The periodic directions that `--pbc` chooses among the three lattice vectors of the run: the nine numbers of
+/// `--cell`, or the `Lattice` key of the structure file, whose own `pbc` key gives way.
 ///
-/// `--pbc` picks periodic directions out of **three** lattice vectors, so all three have to be on
-/// the table. Two ways to get them, and one way not to:
-///
-/// * `--cell` with nine numbers — the rows are used directly.
-/// * a structure file whose `Lattice=` is fully periodic — `--pbc` overrides the file's `pbc=`
-///   key, which is the useful direction of the override (a file written by someone else, run as a
-///   slab without editing it).
-/// * `--cell` with three or six numbers, or a file whose `pbc=` already drops a direction, is
-///   **refused**. Those lattices have fewer than three real vectors; `completed_vectors` would
-///   hand back synthetic unit normals for the rest, and selecting a "periodic direction" out of a
-///   made-up normal is not a thing the user asked for. Silently doing it would produce a cell
-///   whose second lattice vector was invented by this program.
+/// `--cell` with three or six numbers is refused. Those lattices have fewer than three vectors, and a
+/// periodic direction chosen out of a made-up normal is not a thing the user asked for.
 fn apply_pbc_flag(
     cli: &Cli,
-    molecule: &Molecule,
+    text: &str,
     pbc: [bool; 3],
 ) -> pm7_rs::Result<(Option<Cell>, pm7_rs::AxisRotation)> {
-    let rows = match cli.cell_rows {
-        Some(rows) => rows,
+    let rows = match cli.cell_rows.as_deref() {
+        Some(&[a, b, c]) => [a, b, c],
+        Some(_) => return Err(pm7_rs::Pm7Error::InvalidInput(
+            "`--pbc` chooses among three lattice vectors, and `--cell` was given fewer than nine \
+                 numbers. Give all nine."
+                .into(),
+        )),
         None => {
-            let cell = molecule.cell.ok_or_else(|| {
+            pm7_rs::system::extxyz_lattice(text.lines().nth(1).unwrap_or(""))?.ok_or_else(|| {
                 pm7_rs::Pm7Error::InvalidInput(
                     "`--pbc` says which lattice directions are periodic, and this run has no \
-                     lattice at all. Give one with `--cell a11,...,a33` (nine numbers) or use a \
-                     structure file with a Lattice=\"...\" key."
+                 lattice at all. Give one with `--cell a11,...,a33` (nine numbers) or use a \
+                 structure file with a Lattice=\"...\" key."
                         .into(),
                 )
-            })?;
-            if cell.dim() != 3 {
-                let source = if cli.cell.is_some() {
-                    "`--cell` was given fewer than nine numbers"
-                } else {
-                    "the structure file's pbc= key already dropped the others"
-                };
-                return Err(pm7_rs::Pm7Error::InvalidInput(format!(
-                    "`--pbc` chooses among three lattice vectors and this lattice has {}, because \
-                     {source}. Give all nine numbers to `--cell`, or set the pattern in the \
-                     file's pbc= key instead.",
-                    cell.dim()
-                )));
-            }
-            let rows = cell.angstrom_rows();
-            [rows[0], rows[1], rows[2]]
+            })?
         }
     };
     Cell::from_angstrom_rows_pbc(&rows, pbc)
+}
+
+/// The structure without the `Lattice` key, whose name is changed for one that nothing reads.
+fn without_lattice(text: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if let Some(comment) = lines.get_mut(1) {
+        *comment = comment.replace("Lattice=", "unused_lattice=");
+    }
+    lines.join("\n")
 }
 
 fn require_cell(molecule: &Molecule, mode: &str) -> pm7_rs::Result<()> {
@@ -1534,6 +1779,25 @@ fn require_cell(molecule: &Molecule, mode: &str) -> pm7_rs::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// An XYZ file with several structures, or with more atoms than its first line says, is read up to the
+/// end of the first structure. `PM7_QUIET` silences the line that says so.
+fn warn_of_what_was_not_read(path: &str, atoms: usize) {
+    if std::env::var_os("PM7_QUIET").is_some() {
+        return;
+    }
+    let rest = std::fs::read_to_string(path).map_or(0, |text| {
+        let lines = text.lines().skip(atoms + 2);
+        lines.filter(|line| !line.trim().is_empty()).count()
+    });
+    if rest > 0 {
+        eprintln!(
+            "pm7-rs: {} has {rest} more lines after the {atoms} atoms its first line announces. Only the \
+             first structure of a file is read. Set PM7_QUIET to silence this.",
+            path
+        );
+    }
 }
 
 fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
@@ -1551,7 +1815,6 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
         cphf_max_iterations: None,
         stability: pm7_rs::stability::ScfStability::Off,
         exchange_cutoff: None,
-        cell: None,
         cell_rows: None,
         pbc: None,
         dipole_origin: pm7_rs::DipoleOrigin::default(),
@@ -1589,11 +1852,19 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
                 index += 2;
             }
             "--field" => {
-                // Three comma- or space-separated components in volts/Angstrom, MOPAC's
-                // `FIELD=` convention (the potential gradient, so `E = +F.mu`).
+                // Three comma- or space-separated components in atomic units, with the sign of
+                // MOPAC's `FIELD=` (the potential gradient, so `E = +F.mu`).
                 index += 1;
                 let text = argument(args, index, "--field")?;
                 let triple = parse_triple(text, "--field")?;
+                let size = triple.iter().map(|f| f * f).sum::<f64>().sqrt();
+                if size > 0.05 {
+                    eprintln!(
+                        "pm7-rs: a field of {size} atomic units is {:.3} V/Angstrom; since v1.0.0 \
+                         `--field` takes atomic units",
+                        size * HARTREE_TO_EV * ANGSTROM_TO_BOHR
+                    );
+                }
                 cli.field = Some(pm7_rs::ExternalField::new(triple[0], triple[1], triple[2]));
             }
             "--ir" => cli.ir = true,
@@ -1603,16 +1874,7 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
             }
             "--reference" => {
                 index += 1;
-                cli.reference = match argument(args, index, "--reference")? {
-                    "auto" => pm7_rs::ScfReference::Auto,
-                    "rhf" | "restricted" => pm7_rs::ScfReference::Restricted,
-                    "uhf" | "unrestricted" => pm7_rs::ScfReference::Unrestricted,
-                    other => {
-                        return Err(pm7_rs::Pm7Error::InvalidInput(format!(
-                            "unknown --reference `{other}`; expected auto, rhf or uhf"
-                        )))
-                    }
-                };
+                cli.reference = argument(args, index, "--reference")?.parse()?;
             }
             "--molden-basis" => {
                 index += 1;
@@ -1659,9 +1921,7 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
             }
             "--cell" => {
                 index += 1;
-                let (cell, rows) = parse_cell(argument(args, index, "--cell")?)?;
-                cli.cell = Some(cell);
-                cli.cell_rows = rows;
+                cli.cell_rows = Some(parse_cell(argument(args, index, "--cell")?)?);
             }
             "--pbc" => {
                 index += 1;
@@ -1669,7 +1929,10 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
             }
             "--dipole-origin" => {
                 index += 1;
-                cli.dipole_origin = match argument(args, index, "--dipole-origin")? {
+                cli.dipole_origin = match argument(args, index, "--dipole-origin")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
                     "coordinates" | "origin" => pm7_rs::DipoleOrigin::Coordinates,
                     "com" | "centre-of-mass" | "center-of-mass" | "mass" => {
                         pm7_rs::DipoleOrigin::CentreOfMass
@@ -1692,18 +1955,27 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
                 index += 3;
             }
             "--kshift" => {
-                for k in 0..3 {
-                    cli.kshift[k] = parse(args, index + 1 + k, "--kshift")?;
+                for (k, shift) in cli.kshift.iter_mut().enumerate() {
+                    *shift = parse(args, index + 1 + k, "--kshift")?;
                 }
                 index += 3;
             }
             "--smearing" => {
                 let kind = argument(args, index + 1, "--smearing KIND")?.to_owned();
                 let width: f64 = parse(args, index + 2, "--smearing WIDTH")?;
-                cli.smearing = Some(match kind.as_str() {
-                    "fermi" => Smearing::FermiDirac { width_ev: width },
+                // A width in eV, which this option took before v1.0.0, is far too much in Hartree.
+                if width > 0.015 {
+                    eprintln!(
+                        "pm7-rs: a smearing width of {width} Hartree is {:.2} eV; since v1.0.0 \
+                         `--smearing` takes Hartree",
+                        width * HARTREE_TO_EV
+                    );
+                }
+                let width = width * HARTREE_TO_EV;
+                cli.smearing = Some(match kind.to_ascii_lowercase().as_str() {
+                    "fermi" | "fermi-dirac" | "fd" => Smearing::FermiDirac { width_ev: width },
                     "gauss" | "gaussian" => Smearing::Gaussian { width_ev: width },
-                    "mp" => Smearing::MethfesselPaxton {
+                    "mp" | "methfessel-paxton" => Smearing::MethfesselPaxton {
                         width_ev: width,
                         order: 1,
                     },
@@ -1718,7 +1990,8 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
             }
             "--pbc-mode" => {
                 index += 1;
-                cli.pbc_mode = match argument(args, index, "--pbc-mode")? {
+                let name = argument(args, index, "--pbc-mode")?;
+                cli.pbc_mode = match name.to_ascii_lowercase().as_str() {
                     "ewald" => PbcMode::Ewald,
                     "mopac" => PbcMode::MopacCluster,
                     other => {
@@ -1762,11 +2035,12 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
                 cli.opt_max_iter = Some(parse(args, index, "--opt-max-iter")?);
             }
             "--stability-every" => {
+                index += 1;
                 cli.stability_every = Some(parse(args, index, "--stability-every")?);
             }
             "--supercell" => {
-                for k in 0..3 {
-                    cli.supercell[k] = parse(args, index + 1 + k, "--supercell")?;
+                for (k, repeat) in cli.supercell.iter_mut().enumerate() {
+                    *repeat = parse(args, index + 1 + k, "--supercell")?;
                 }
                 index += 3;
             }
@@ -1839,27 +2113,17 @@ fn parse_args(args: &[String]) -> pm7_rs::Result<Cli> {
 ///
 /// Also accepts three (a 1-D chain) or six (a 2-D sheet), so the flag covers every periodicity
 /// the code does rather than only the 3-D case.
-fn parse_cell(text: &str) -> pm7_rs::Result<(Cell, Option<[[f64; 3]; 3]>)> {
-    let values: Vec<f64> = text
-        .split(',')
-        .map(|s| s.trim().parse::<f64>())
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| {
-            pm7_rs::Pm7Error::InvalidInput(format!(
-                "--cell wants comma-separated numbers: `{text}`"
-            ))
-        })?;
+fn parse_cell(text: &str) -> pm7_rs::Result<Vec<[f64; 3]>> {
+    let values = parse_numbers(text).map_err(|_| {
+        pm7_rs::Pm7Error::InvalidInput(format!("--cell wants comma-separated numbers: `{text}`"))
+    })?;
     if values.len() % 3 != 0 || values.is_empty() || values.len() > 9 {
         return Err(pm7_rs::Pm7Error::InvalidInput(format!(
             "--cell wants 3, 6 or 9 numbers (1-D, 2-D or 3-D); got {}",
             values.len()
         )));
     }
-    let rows: Vec<[f64; 3]> = values.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
-    // The full 3x3 is kept only when it was actually given: `--pbc` needs three real lattice
-    // vectors to choose between, and three or six numbers have already chosen.
-    let full = (rows.len() == 3).then(|| [rows[0], rows[1], rows[2]]);
-    Ok((Cell::from_angstrom_rows(&rows)?, full))
+    Ok(values.chunks(3).map(|c| [c[0], c[1], c[2]]).collect())
 }
 
 /// `--pbc TTF`, spelled exactly as the Python CLI and extended XYZ spell it.
@@ -1891,11 +2155,21 @@ fn parse_pbc(text: &str) -> pm7_rs::Result<[bool; 3]> {
     Ok(flags)
 }
 
+/// Is `q` the zone centre or a reciprocal-lattice vector, which is the same wavevector?
+fn is_zone_centre(q: &[f64; 3]) -> bool {
+    q.iter().all(|c| (c - c.round()).abs() < 1.0e-9)
+}
+
+/// Numbers separated by commas, spaces or both.
+fn parse_numbers(text: &str) -> std::result::Result<Vec<f64>, std::num::ParseFloatError> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
 fn parse_triple(text: &str, flag: &str) -> pm7_rs::Result<[f64; 3]> {
-    let values: Vec<f64> = text
-        .split(',')
-        .map(|s| s.trim().parse::<f64>())
-        .collect::<std::result::Result<_, _>>()
+    let values = parse_numbers(text)
         .map_err(|_| pm7_rs::Pm7Error::InvalidInput(format!("{flag} wants `x,y,z`: `{text}`")))?;
     if values.len() != 3 {
         return Err(pm7_rs::Pm7Error::InvalidInput(format!(
@@ -1922,15 +2196,18 @@ fn print_usage() {
     eprintln!(
         "usage: pm7_rs_cli <mode> structure.xyz [options]\n\
          \n\
+         Results are in Hartree atomic units, options too unless said otherwise; the structure file and\n\
+         the lengths that go with it are in Angstrom. --json gives energies in eV as well.\n\
+         \n\
          modes\n  \
            energy        total energy and heat of formation\n  \
            charges       energy plus Mulliken charges\n  \
-           gradient      analytic nuclear gradient dE/dR (eV/Bohr)\n  \
+           gradient      analytic nuclear gradient dE/dR (Hartree/Bohr)\n  \
            forces        the same, negated: -dE/dR\n  \
            stress        analytic stress tensor and pressure   [periodic]\n  \
            optimize      L-BFGS geometry optimization\n  \
            frequencies   harmonic vibrational frequencies; --ir adds intensities\n  \
-           hessian       the analytic Cartesian Hessian (eV/Bohr^2)\n  \
+           hessian       the analytic Cartesian Hessian (Hartree/Bohr^2)\n  \
            orbitals      orbital energies and occupations; --json adds the coefficients\n  \
            molden        the wavefunction in Molden format; -o writes it to a file\n  \
            phonons       force constants and frequencies at one or more q  [periodic]\n  \
@@ -1946,30 +2223,33 @@ fn print_usage() {
            --multiplicity M           spin multiplicity\n  \
            --molden-basis B           sto-6g (default) or sto, for `molden`\n  \
            --lo-to X,Y,Z              LO-TO direction for `born`, `dfpt` and `phonons`\n                             \
-                             (3-D only; no default, because the q -> 0 limit is\n                             \
-                             direction dependent)\n  \
+                             (no default, because the q -> 0 limit is direction\n                             \
+                             dependent; zero in 1-D and 2-D)\n  \
            --json                     machine-readable output\n  \
            --no-diis                  plain SCF iteration\n  \
            --output FILE, -o FILE     write the result to a file (optimize, molden)\n  \
            --opt-output FILE          accepted alias for --output\n  \
            --opt-cell                 relax the lattice too, not just the atoms (optimize)\n  \
-           --gtol EV_PER_BOHR         optimizer force convergence (default 1e-3)\n  \
-           --stress-tol EV_PER_BOHR3  optimizer stress convergence, with --opt-cell\n  \
+           --gtol HARTREE_PER_BOHR    optimizer force convergence (default 3.7e-5)\n  \
+           --stress-tol STRESS        optimizer stress convergence, with --opt-cell, in\n                             \
+                             Hartree/Bohr^3 (default 1.8e-7)\n  \
            --opt-max-iter N           optimizer iteration limit (default 200)\n  \
-  --stability-every N        re-check SCF stability every Nth optimizer step\n                             \
+           --stability-every N        re-check SCF stability every Nth optimizer step\n                             \
                              (default 0, never)\n  \
            --exchange-cutoff IN OUT   smooth long-range-exchange cutoff (Bohr) for the CPHF;\n                             \
                              omitted = exact and bit-identical\n  \
            --scf-tolerance TOL        SCF density convergence (default 1e-7)\n  \
            --max-scf N                SCF iteration budget (default 200)\n  \
-           --cphf-max-iterations N    CPHF orbital-response budget (default 100); raise it when\n                             \
+           --cphf-max-iterations N    CPHF orbital-response budget (default 400); raise it when\n                             \
                              a small-gap cell reports an unconverged response\n  \
            --stability MODE           off (default), check, or follow: is the converged SCF\n                             \
-                             solution a minimum, and escape it if not\n  \
-           --dandc [BUFFER]           divide-and-conquer SCF, for `energy`, `charges` and\n                             \
-                             `optimize`. BUFFER is the buffer radius in Angstrom and\n                             \
+                             solution a minimum, and escape it if not. `frequencies`,\n                             \
+                             `hessian` and `molden` only warn, when it is not one\n  \
+           --dandc [BUFFER]           divide-and-conquer SCF, for `energy`, `charges`,\n                             \
+                             `gradient`, `forces` and `optimize`. BUFFER is the buffer radius in Angstrom and\n                             \
                              defaults to 7.9; do not go below 7\n  \
-           --field FX,FY,FZ           uniform electric field in V/Angstrom, MOPAC FIELD= sign\n  \
+           --field FX,FY,FZ           uniform electric field in atomic units (51.42 V/Angstrom),\n                             \
+                             with the sign of MOPAC's FIELD=\n  \
            --dipole-origin WHERE      coordinates | com | charge, for a charged species' dipole\n  \
            --ir                       with frequencies, also report IR intensities\n  \
            --projection KIND          rigid (default) | translations | none, for frequencies;\n                             \
@@ -1980,8 +2260,8 @@ fn print_usage() {
            --pbc TTF                  which lattice vectors are periodic; any pattern, e.g. TFT\n  \
            --kpoints N1 N2 N3         Gamma-centred Monkhorst-Pack mesh (default: Gamma)\n  \
            --kshift S1 S2 S3          mesh shift in fractional units\n  \
-           --smearing KIND WIDTH      fermi | gauss | mp | none, width in eV\n  \
-           --pbc-mode ewald|mopac     ewald (default) or the MOPAC-compatible truncated sum\n  \
+           --smearing KIND WIDTH      fermi | gauss | mp | none, width in Hartree\n  \
+           --pbc-mode ewald           the electrostatics of a cell; ewald is the only mode\n  \
            --supercell N1 N2 N3       force-constant supercell (phonons; default 1 1 1)\n  \
            --qpoints X,Y,Z [X,Y,Z...] fractional q (phonons) or k (bands) points\n  \
            --acoustic-sum-rule        project the acoustic sum rule out (the default)\n  \

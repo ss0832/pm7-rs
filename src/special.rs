@@ -180,6 +180,11 @@ pub fn exp_integral_e1(x: f64) -> f64 {
         }
         return -EULER_GAMMA - x.ln() + sum;
     }
+    e1_continued_fraction(x) * (-x).exp()
+}
+
+/// `e^{x} E₁(x)` for `x > 1`, from the continued fraction of [`exp_integral_e1`].
+fn e1_continued_fraction(x: f64) -> f64 {
     const TINY: f64 = 1.0e-300;
     let mut b = x + 1.0;
     let mut c = 1.0 / TINY;
@@ -196,18 +201,14 @@ pub fn exp_integral_e1(x: f64) -> f64 {
             break;
         }
     }
-    h * (-x).exp()
+    h
 }
 
 /// `E₁(x)` with the `e^{−x}` factor removed: `e^{x} E₁(x)`. Stays finite for large `x`, where
 /// `E₁` itself underflows.
 pub fn exp_integral_e1_scaled(x: f64) -> f64 {
-    if x <= 0.0 {
-        return f64::INFINITY;
-    }
     if x > 1.0 {
-        // The continued fraction is exactly this quantity before the exponential is applied.
-        return exp_integral_e1(x) * x.exp();
+        return e1_continued_fraction(x);
     }
     exp_integral_e1(x) * x.exp()
 }

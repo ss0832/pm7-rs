@@ -29,22 +29,64 @@ fn fact(n: usize) -> f64 {
     F[n]
 }
 
-/// Principal quantum number of shell `shell` (1 = s, 2 = p, 3 = d) of element `z`.
-fn npq(z: u8, shell: usize) -> i32 {
-    match shell {
-        3 => iiid(z),
-        _ => iii(z),
+/// Principal quantum number of shell `shell` (1 = s, 2 = p, 3 = d) of element `z` for the
+/// overlap, MOPAC `npq` (`parameters_C.F90:160-208`).
+///
+/// It differs from the plain valence quantum number for the noble gases: Ne..Rn carry the *next*
+/// period's s shell (Ne is 3s 2p), and He a 2p. Zero means MOPAC gives the element no overlap.
+pub(crate) fn npq(z: u8, shell: usize) -> i32 {
+    let noble = matches!(z, 10 | 18 | 36 | 54 | 86);
+    match (shell, z) {
+        (1, _) => iii(z) + i32::from(noble),
+        (2, 2) => 2,
+        (2, _) => iii(z),
+        _ => iiid(z) + i32::from(noble),
+    }
+}
+
+/// Whether MOPAC evaluates this atom's overlaps with the closed forms of `diat2` rather than the
+/// general `ss`/`bfn` series. It takes both atoms of a pair (`diat.F90`, `use_diat2`).
+#[inline]
+pub(crate) fn uses_closed_form(e: &Pm7Element) -> bool {
+    e.z <= 17 && e.n_orb < 9 && e.z != 2 && e.z != 10
+}
+
+/// The overlap block of one pair, by the same formula MOPAC picks for that pair of elements.
+///
+/// The choice is per **pair**: one d-bearing atom elsewhere in the molecule must not change how
+/// an O-H overlap is computed. The two routes return the block in the same global frame.
+pub fn pair_overlap<S: Scalar>(
+    ei: &Pm7Element,
+    ej: &Pm7Element,
+    dvec: [S; 3],
+) -> crate::error::Result<[[S; 9]; 9]> {
+    if uses_closed_form(ei) && uses_closed_form(ej) {
+        let mut out = [[S::cst(0.0); 9]; 9];
+        if ei.n_orb == 0 || ej.n_orb == 0 {
+            return Ok(out);
+        }
+        let s4 = crate::overlap::diatom_overlap_g::<S>(ei, ej, dvec)?;
+        for (row, r4) in out.iter_mut().zip(&s4) {
+            row[..4].copy_from_slice(r4);
+        }
+        Ok(out)
+    } else {
+        Ok(diat_overlap::<S>(ei, ej, dvec))
     }
 }
 
 /// MOPAC `bfn`: the "B" integrals `bf[0..=12]` for the overlap, generic over the
-/// scalar type. `x = (ζa − ζb)·r/2`.
-fn bfn<S: Scalar>(x: S) -> [S; 13] {
+/// scalar type, times `e^{-shared}`. `x = (ζa − ζb)·r/2`; see [`crate::overlap::shared_exponent`].
+fn bfn<S: Scalar>(x: S, shared: S) -> [S; 13] {
     let mut bf = [S::cst(0.0); 13];
     let absx = x.val().abs();
     if absx > 3.0 {
-        let expx = x.exp();
-        let expmx = expx.recip();
+        let (expx, expmx) = if shared.val() == 0.0 {
+            let expx = x.exp();
+            (expx, expx.recip())
+        } else {
+            ((x - shared).exp(), (-x - shared).exp())
+        };
         let inv = x.recip();
         bf[0] = (expx - expmx) * inv;
         for i in 1..=12 {
@@ -79,6 +121,12 @@ fn bfn<S: Scalar>(x: S) -> [S; 13] {
                 y = y + xm * coeff;
             }
             bf[i] = y;
+        }
+    }
+    if absx <= 3.0 && shared.val() != 0.0 {
+        let scale = (-shared).exp();
+        for b in &mut bf {
+            *b = *b * scale;
         }
     }
     bf
@@ -118,11 +166,12 @@ fn ss<S: Scalar>(na: i32, nb: i32, la1: i32, lb1: i32, m1: i32, ua: f64, ub: f64
     // A integrals af(0..19).
     let mut af = [S::cst(0.0); 20];
     let quo = p.recip();
-    af[0] = quo * (-p).exp();
+    let shared = crate::overlap::shared_exponent(p, bb);
+    af[0] = quo * (shared - p).exp();
     for n in 1..20 {
         af[n] = af[n - 1] * (n as f64) * quo + af[0];
     }
-    let bf = bfn(bb);
+    let bf = bfn(bb, shared);
     let mut sum = S::cst(0.0);
     let lam1 = la - m;
     let lbm1 = lb - m;
@@ -185,7 +234,7 @@ fn coe<S: Scalar>(v: [S; 3], nij: usize) -> (S, [S; 76]) {
     let r = (xy2 + z2 * z2).sqrt();
     let xy = xy2.sqrt();
     let (ca, cb, sa, sb);
-    if xy.val() >= 1.0e-10 {
+    if xy.val() >= 1.0e-100 {
         ca = x2 * xy.recip();
         cb = z2 * r.recip();
         sa = y2 * xy.recip();
@@ -265,7 +314,7 @@ pub fn diat_overlap<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, dvec: [S; 3]) -
     let mut di = [[S::cst(0.0); 9]; 9];
     let norbi = ei.n_orb;
     let norbj = ej.n_orb;
-    if norbi == 0 || norbj == 0 {
+    if norbi == 0 || norbj == 0 || npq(ei.z, 1) == 0 || npq(ej.z, 1) == 0 {
         return di;
     }
     let nij = norbi.max(norbj);

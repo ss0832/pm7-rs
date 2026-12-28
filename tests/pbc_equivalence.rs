@@ -39,7 +39,6 @@ fn periodic_options(cutoff_angstrom: f64) -> Pm7Options {
     Pm7Options {
         pbc: Some(PbcOptions {
             short_range_cutoff: 9.0 * a,
-            exchange_cutoff: cutoff_angstrom * a,
             correction_cutoff: cutoff_angstrom * a,
             ..PbcOptions::default()
         }),

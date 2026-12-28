@@ -18,6 +18,7 @@
 //!   correctness reference (each Cartesian component re-runs the SCF twice).
 
 use crate::basis::Basis;
+use crate::constants::{EV_TO_HARTREE, HARTREE_TO_EV};
 use crate::error::Result;
 use crate::fock::build_fock;
 use crate::linalg::Matrix;
@@ -27,15 +28,18 @@ use crate::repulsion::core_core_energy;
 use crate::scf::{run_pm7, Pm7Options, Pm7Result};
 use crate::system::Molecule;
 
-/// Post-SCF correction Hessian (dispersion + PM7-HH H–H repulsion) scattered into
-/// `hess` (eV/Bohr²). The corrections are pairwise in the interatomic distance, so
+/// Post-SCF correction Hessian (dispersion, PM7-HH H–H repulsion, hydrogen bonds and the
+/// molecular-mechanics corrections) scattered into `hess` (eV/Bohr²). The corrections are pairwise in the interatomic distance, so
 /// their 3×3 blocks are second-order dual (`Dual2`) derivatives, scattered exactly
-/// like the core-core term. No-op when the method disables corrections.
+/// like the core-core term. PM7-minus keeps the molecular-mechanics terms only.
 pub fn add_correction_hessian(
     molecule: &Molecule,
     options: &Pm7Options,
     hess: &mut crate::linalg::Matrix,
 ) {
+    crate::mm_corrections::for_each_second_derivative(molecule, |row, col, _, v| {
+        hess[(row, col)] += v * crate::constants::KCAL_TO_EV;
+    });
     if !options.method.has_post_scf_corrections() {
         return;
     }
@@ -52,7 +56,7 @@ pub fn add_correction_hessian(
             let d = molecule.atoms[j].position - molecule.atoms[i].position;
             let dvec = [Dual2::var(d.x, 0), Dual2::var(d.y, 1), Dual2::var(d.z, 2)];
             let r = (dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2]).sqrt();
-            let mut e = crate::dispersion::pair_dispersion_scalar::<Dual2>(zi, zj, nb[i], nb[j], r);
+            let mut e = discrete_dispersion(options, zi, zj, nb[i], nb[j], r);
             if hh && zi == 1 && zj == 1 {
                 e = e + crate::hh_rep::poly_scalar::<Dual2>(r * a0);
             }
@@ -68,8 +72,38 @@ pub fn add_correction_hessian(
             }
         }
     }
+    if options.smooth_dispersion {
+        add_smooth_dispersion_hessian(molecule, f64::INFINITY, hess);
+    }
     // Many-body hydrogen-bond term (numerical, at fixed topology); no-op without H-bonds.
     crate::hbond::add_hbond_hessian(molecule, hess);
+}
+
+/// The pairwise dispersion for the second-derivative loops, zero under `smooth_dispersion`: a
+/// coefficient that follows the coordination number is not pairwise, and
+/// [`crate::dispersion::dispersion_hessian_smooth_phased`] supplies it whole.
+fn discrete_dispersion(
+    options: &Pm7Options,
+    zi: u8,
+    zj: u8,
+    nb_i: usize,
+    nb_j: usize,
+    r: crate::dual2::Dual2,
+) -> crate::dual2::Dual2 {
+    if options.smooth_dispersion {
+        return crate::dual2::Dual2::constant(0.0);
+    }
+    crate::dispersion::pair_dispersion_scalar(zi, zj, nb_i, nb_j, r)
+}
+
+/// Add the smooth dispersion's Hessian, eV/Bohr², every image of an atom moving with it.
+fn add_smooth_dispersion_hessian(molecule: &Molecule, cutoff: f64, hess: &mut Matrix) {
+    let h = crate::dispersion::dispersion_hessian_smooth_phased(molecule, cutoff, |_| [1.0, 0.0]);
+    for r in 0..h.n {
+        for c in 0..h.n {
+            hess[(r, c)] += h.get(r, c).0 * crate::constants::KCAL_TO_EV;
+        }
+    }
 }
 
 /// [`add_correction_hessian`] over periodic images, with the same tapered cutoff the periodic
@@ -79,18 +113,23 @@ pub fn add_correction_hessian(
 /// distance, so the taper's product rule (`w'' e + 2 w' e' + w e''`) comes out of the arithmetic
 /// instead of being written by hand. A molecule takes the same path with an infinite cutoff, and
 /// the taper is then the constant 1.
+///
+/// Adds to `hess` in eV/Bohr².
 pub fn add_correction_hessian_periodic(
     molecule: &Molecule,
     options: &Pm7Options,
     hess: &mut crate::linalg::Matrix,
 ) {
-    if !options.method.has_post_scf_corrections() {
-        return;
-    }
     let Some(pbc) = options.pbc_for(molecule) else {
         add_correction_hessian(molecule, options, hess);
         return;
     };
+    crate::mm_corrections::for_each_second_derivative(molecule, |row, col, _, v| {
+        hess[(row, col)] += v * crate::constants::KCAL_TO_EV;
+    });
+    if !options.method.has_post_scf_corrections() {
+        return;
+    }
     use crate::dual::Scalar;
     use crate::dual2::Dual2;
     let cutoff = pbc.correction_cutoff;
@@ -112,7 +151,7 @@ pub fn add_correction_hessian_periodic(
         ];
         let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let (za, zb) = (molecule.atoms[a].z, molecule.atoms[b].z);
-        let mut e = crate::dispersion::pair_dispersion_scalar::<Dual2>(za, zb, nb[a], nb[b], r);
+        let mut e = discrete_dispersion(options, za, zb, nb[a], nb[b], r);
         if hh && za == 1 && zb == 1 {
             e = e + crate::hh_rep::poly_scalar::<Dual2>(r * a0);
         }
@@ -127,6 +166,9 @@ pub fn add_correction_hessian_periodic(
                 hess[(3 * b + ax, 3 * a + bx)] -= val;
             }
         }
+    }
+    if options.smooth_dispersion {
+        add_smooth_dispersion_hessian(molecule, cutoff, hess);
     }
     // The EH+ hydrogen-bond Hessian is already image-aware: it builds the unwrapped cluster,
     // takes only the bonds this cell owns, and folds the block back onto the central atoms.
@@ -143,21 +185,29 @@ pub fn add_correction_hessian_periodic(
 /// The pairwise terms scatter exactly like the skeleton: diagonals unphased, off-diagonals with
 /// `e^{±iq·T}`. The many-body EH+ term goes through
 /// [`crate::hbond::add_hbond_hessian_phased`], which phases per cluster image.
+///
+/// In eV/Bohr².
 pub fn add_correction_hessian_phased(
     molecule: &Molecule,
     options: &Pm7Options,
     q_cart: Vec3,
     out: &mut crate::cmatrix::CMatrix,
 ) {
-    if !options.method.has_post_scf_corrections() {
-        return;
-    }
     let Some(pbc) = options.pbc_for(molecule) else {
         return;
     };
     let Some(cell) = molecule.cell else {
         return;
     };
+    crate::mm_corrections::for_each_second_derivative(molecule, |row, col, t, v| {
+        let angle = q_cart.dot(cell.translation(t));
+        let w = v * crate::constants::KCAL_TO_EV;
+        let (re, im) = out.get(row, col);
+        out.set(row, col, re + w * angle.cos(), im + w * angle.sin());
+    });
+    if !options.method.has_post_scf_corrections() {
+        return;
+    }
     use crate::dual::Scalar;
     use crate::dual2::Dual2;
     let cutoff = pbc.correction_cutoff;
@@ -175,7 +225,7 @@ pub fn add_correction_hessian_phased(
         ];
         let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         let (za, zb) = (molecule.atoms[a].z, molecule.atoms[b].z);
-        let mut e = crate::dispersion::pair_dispersion_scalar::<Dual2>(za, zb, nb[a], nb[b], r);
+        let mut e = discrete_dispersion(options, za, zb, nb[a], nb[b], r);
         if hh && za == 1 && zb == 1 {
             e = e + crate::hh_rep::poly_scalar::<Dual2>(r * a0);
         }
@@ -200,6 +250,19 @@ pub fn add_correction_hessian_phased(
             }
         }
     }
+    if options.smooth_dispersion {
+        let h = crate::dispersion::dispersion_hessian_smooth_phased(molecule, cutoff, |t| {
+            let angle = q_cart.dot(cell.translation(t));
+            [angle.cos(), angle.sin()]
+        });
+        for r in 0..h.n {
+            for c in 0..h.n {
+                let (re, im) = out.get(r, c);
+                let (x, y) = h.get(r, c);
+                out.set(r, c, re + x * kcal_to_ev, im + y * kcal_to_ev);
+            }
+        }
+    }
     crate::hbond::add_hbond_hessian_phased(molecule, &cell, q_cart, out);
 }
 
@@ -216,45 +279,35 @@ pub fn correction_gradient_and_virial(
     molecule: &Molecule,
     options: &Pm7Options,
 ) -> (Vec<Vec3>, crate::math::Mat3) {
-    let n = molecule.atoms.len();
+    // The molecular-mechanics corrections, in lockstep with `scf::correction_energy`. Adding an
+    // energy term without its derivative would leave `optimize` pulling against `energy`, which is
+    // worse than omitting both. Every method carries them, PM7-minus included.
+    let (mut g, mut virial) = crate::mm_corrections::c_triple_bond_gradient_and_virial(molecule);
+    let mut add = |(grad, vir): (Vec<Vec3>, crate::math::Mat3)| {
+        for (gi, mi) in g.iter_mut().zip(grad) {
+            *gi += mi;
+        }
+        virial = virial.plus(&vir);
+    };
+    add(crate::mm_corrections::si_o_h_gradient_and_virial(molecule));
+    let k = crate::constants::KCAL_TO_EV;
     if !options.method.has_post_scf_corrections() {
-        return (vec![Vec3::zero(); n], crate::math::Mat3::zero());
+        return (g.into_iter().map(|g| g * k).collect(), virial.scaled(k));
     }
     let cutoff = options
         .pbc_for(molecule)
         .map(|p| p.correction_cutoff)
         .unwrap_or(f64::INFINITY);
-    let (mut g, mut virial) = if options.smooth_dispersion {
+    add(if options.smooth_dispersion {
         crate::dispersion::dispersion_gradient_smooth_cut(molecule, cutoff)
     } else {
         crate::dispersion::dispersion_gradient_cut(molecule, cutoff)
-    };
+    });
     if options.method.has_hh_repulsion() {
-        let (hg, hv) = crate::hh_rep::hh_repulsion_gradient_cut(molecule, cutoff);
-        for (gi, hi) in g.iter_mut().zip(hg) {
-            *gi += hi;
-        }
-        virial = virial.plus(&hv);
+        add(crate::hh_rep::hh_repulsion_gradient_cut(molecule, cutoff));
     }
     // Hydrogen-bond gradient (kcal/mol per Bohr), same units as the dispersion term.
-    let (hbg, hbv) = crate::hbond::hydrogen_bond_gradient_and_virial(molecule);
-    for (gi, hi) in g.iter_mut().zip(hbg) {
-        *gi += hi;
-    }
-    virial = virial.plus(&hbv);
-    // The molecular-mechanics corrections, in lockstep with `scf::correction_energy`. Adding an
-    // energy term without its derivative would leave `optimize` pulling against `energy`, which is
-    // worse than omitting both.
-    for (grad, vir) in [
-        crate::mm_corrections::c_triple_bond_gradient_and_virial(molecule),
-        crate::mm_corrections::si_o_h_gradient_and_virial(molecule),
-    ] {
-        for (gi, mi) in g.iter_mut().zip(grad) {
-            *gi += mi;
-        }
-        virial = virial.plus(&vir);
-    }
-    let k = crate::constants::KCAL_TO_EV;
+    add(crate::hbond::hydrogen_bond_gradient_and_virial(molecule));
     (g.into_iter().map(|g| g * k).collect(), virial.scaled(k))
 }
 
@@ -287,28 +340,20 @@ pub(crate) fn pair_dual(
     // A bond exactly aligned with the local-frame rotation's singular axis (sp: +x, d: ±z)
     // makes the forward-mode derivative of the two-center integrals collapse; fall back to a
     // finite-difference of the (always-correct) f64 integrals for that rare pair.
-    if crate::rotfix::near_frame_singularity(d, has_any_d) {
-        return Ok(crate::rotfix::pair_dual_fd(ea, eb, d, has_any_d));
+    if crate::rotfix::near_frame_singularity(ea, eb, d, has_any_d) {
+        return Ok(crate::rotfix::pair_dual_fd(ea, eb, d));
     }
-    if has_any_d {
-        let dv = [Dual::var(d.x, 0), Dual::var(d.y, 1), Dual::var(d.z, 2)];
-        let te = crate::mndod_twocenter::pair_two_electron_d_g::<Dual>(ea, eb, dv);
-        let s = crate::overlap_d::diat_overlap::<Dual>(ea, eb, dv);
-        Ok((te, s))
+    let dv = [Dual::var(d.x, 0), Dual::var(d.y, 1), Dual::var(d.z, 2)];
+    let te = if has_any_d {
+        crate::mndod_twocenter::pair_two_electron_d_g::<Dual>(ea, eb, dv)
     } else {
-        let te = crate::integrals::pair_two_electron_dual(ea, eb, d);
-        let s4 = crate::overlap::diatom_overlap_dual(ea, pa, eb, pb)?;
-        let mut s = [[Dual::constant(0.0); 9]; 9];
-        for i in 0..4 {
-            for j in 0..4 {
-                s[i][j] = s4[i][j];
-            }
-        }
-        Ok((te, s))
-    }
+        crate::integrals::pair_two_electron_dual(ea, eb, d)
+    };
+    let s = crate::overlap_d::pair_overlap::<Dual>(ea, eb, dv)?;
+    Ok((te, s))
 }
 
-/// Electronic energy (eV) at a **fixed density** matrix (no SCF, no core-core term).
+/// Electronic energy (Hartree) at a **fixed density** matrix (no SCF, no core-core term).
 pub fn electronic_energy_at_fixed_density(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -331,10 +376,10 @@ pub fn electronic_energy_at_fixed_density_with(
     let basis = Basis::build(molecule, params)?;
     let core = crate::hamiltonian::build_core_field(molecule, &basis, params, false, field)?;
     let f = build_fock(molecule, &basis, params, &core, density)?;
-    Ok(0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f)))
+    Ok(0.5 * (density.frobenius_dot(&core.h_core) + density.frobenius_dot(&f)) * EV_TO_HARTREE)
 }
 
-/// NDDO electronic + core-core energy (eV) at a **fixed density**.
+/// NDDO electronic + core-core energy (Hartree) at a **fixed density**.
 ///
 /// This low-level function intentionally excludes method-specific post-SCF corrections because
 /// it has no [`Pm7Options`] argument. Use [`run_pm7`] for the complete PM7-family total energy.
@@ -354,14 +399,18 @@ pub fn energy_at_fixed_density_with(
     field: Option<&crate::field::ExternalField>,
 ) -> Result<f64> {
     let mut total = electronic_energy_at_fixed_density_with(molecule, params, density, field)?
-        + core_core_energy(molecule, params)?;
+        + core_core_energy(molecule, params)? * EV_TO_HARTREE;
     if let Some(f) = field {
-        total += f.core_energy(molecule, params)?;
+        total += f.core_energy(molecule, params)? * EV_TO_HARTREE;
     }
     Ok(total)
 }
 
-/// Hellmann–Feynman nuclear gradient. `step` is the displacement in Bohr (default 5e-4).
+/// Hellmann–Feynman nuclear gradient of a **closed-shell molecule**, its electronic term by central
+/// difference at fixed density. `step` is the displacement in Bohr (5e-4 is a good one).
+///
+/// An independent check of [`closed_form_gradient`], which is the one to use: that covers open
+/// shells and periodic cells too, and is exact. Both are refused here.
 pub fn analytic_gradient(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -370,8 +419,21 @@ pub fn analytic_gradient(
 ) -> Result<GradientResult> {
     use rayon::prelude::*;
 
+    if molecule.is_periodic() {
+        return Err(crate::Pm7Error::InvalidInput(
+            "analytic_gradient differentiates the molecular energy; use closed_form_gradient for a \
+             periodic cell"
+                .into(),
+        ));
+    }
     let scf = run_pm7(molecule, params, options)?;
-    let energy_ev = scf.total_ev;
+    if scf.unrestricted {
+        return Err(crate::Pm7Error::InvalidInput(
+            "analytic_gradient differentiates the closed-shell energy; use closed_form_gradient \
+             for an unrestricted solution"
+                .into(),
+        ));
+    }
     let nat = molecule.atoms.len();
     let density = scf.density.clone();
 
@@ -402,7 +464,7 @@ pub fn analytic_gradient(
             let field = options.active_field();
             let ep = electronic_energy_at_fixed_density_with(&plus, params, &density, field)?;
             let em = electronic_energy_at_fixed_density_with(&minus, params, &density, field)?;
-            Ok((a, k, (ep - em) / (2.0 * step)))
+            Ok((a, k, (ep - em) * HARTREE_TO_EV / (2.0 * step)))
         })
         .collect::<Result<Vec<_>>>()?;
     for (a, k, g) in electronic {
@@ -422,18 +484,7 @@ pub fn analytic_gradient(
         *g += correction;
     }
 
-    let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-    Ok(GradientResult {
-        scf,
-        energy_ev,
-        gradient,
-        forces,
-        max_gradient,
-    })
+    Ok(GradientResult::from_ev(scf, gradient))
 }
 
 #[derive(Clone, Debug)]
@@ -442,12 +493,34 @@ pub struct GradientResult {
     pub scf: Pm7Result,
     /// Total energy (eV).
     pub energy_ev: f64,
-    /// Gradient dE/dR in eV/Bohr (atomic-unit length).
+    /// Gradient dE/dR in Hartree/Bohr.
     pub gradient: Vec<Vec3>,
-    /// Forces = −gradient (eV/Bohr).
+    /// Forces = −gradient (Hartree/Bohr).
     pub forces: Vec<Vec3>,
-    /// Largest gradient component magnitude (eV/Bohr).
+    /// Largest gradient component magnitude (Hartree/Bohr).
     pub max_gradient: f64,
+}
+
+impl GradientResult {
+    /// From a gradient in eV/Bohr, the unit the energy is differentiated in.
+    fn from_ev(scf: Pm7Result, gradient: Vec<Vec3>) -> Self {
+        let gradient = in_hartree(gradient);
+        Self {
+            energy_ev: scf.total_ev,
+            forces: gradient.iter().map(|g| *g * -1.0).collect(),
+            max_gradient: gradient
+                .iter()
+                .flat_map(|g| g.to_array())
+                .fold(0.0_f64, |m, v| m.max(v.abs())),
+            scf,
+            gradient,
+        }
+    }
+
+    /// Total energy (Hartree).
+    pub fn energy_hartree(&self) -> f64 {
+        self.energy_ev * EV_TO_HARTREE
+    }
 }
 
 /// Finite-difference nuclear gradient. `step` is the displacement in Bohr (default 5e-4).
@@ -458,7 +531,6 @@ pub fn numerical_gradient(
     step: f64,
 ) -> Result<GradientResult> {
     let scf = run_pm7(molecule, params, options)?;
-    let energy_ev = scf.total_ev;
     let nat = molecule.atoms.len();
     let mut gradient = vec![Vec3::zero(); nat];
 
@@ -477,19 +549,7 @@ pub fn numerical_gradient(
         }
     }
 
-    let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-
-    Ok(GradientResult {
-        scf,
-        energy_ev,
-        gradient,
-        forces,
-        max_gradient,
-    })
+    Ok(GradientResult::from_ev(scf, gradient))
 }
 
 /// Fully closed-form (dual-number) Hellmann–Feynman gradient. The two-electron and
@@ -507,25 +567,12 @@ pub fn closed_form_gradient(
     let correction_grad = correction_gradient(molecule, options);
     if scf.unrestricted {
         // Open-shell: spin-resolved closed-form fixed-density (Hellmann–Feynman) gradient.
-        let energy_ev = scf.total_ev;
         let mut gradient = fixed_density_gradient_uhf_with(molecule, params, &scf, options)?.0;
         for (g, c) in gradient.iter_mut().zip(&correction_grad) {
             *g += *c;
         }
-        let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-        let max_gradient = gradient
-            .iter()
-            .flat_map(|g| g.to_array())
-            .fold(0.0_f64, |m, v| m.max(v.abs()));
-        return Ok(GradientResult {
-            scf,
-            energy_ev,
-            gradient,
-            forces,
-            max_gradient,
-        });
+        return Ok(GradientResult::from_ev(scf, gradient));
     }
-    let energy_ev = scf.total_ev;
     // A k-point run hands back `P(T)`; use it, because the resonance and exchange terms of the
     // gradient contract the block at the translation they act on.
     let divisions = options
@@ -540,18 +587,7 @@ pub fn closed_form_gradient(
     for (g, c) in gradient.iter_mut().zip(&correction_grad) {
         *g += *c;
     }
-    let forces: Vec<Vec3> = gradient.iter().map(|g| *g * -1.0).collect();
-    let max_gradient = gradient
-        .iter()
-        .flat_map(|g| g.to_array())
-        .fold(0.0_f64, |m, v| m.max(v.abs()));
-    Ok(GradientResult {
-        scf,
-        energy_ev,
-        gradient,
-        forces,
-        max_gradient,
-    })
+    Ok(GradientResult::from_ev(scf, gradient))
 }
 
 /// A density resolved by lattice translation wherever the translation matters.
@@ -622,7 +658,7 @@ pub fn bloch_spin_densities(
 
 /// Total closed-form gradient (core-core + electronic) at an **arbitrary fixed density** `p`
 /// (no SCF solve). Finite-differencing this over the nuclei at fixed `p` gives the skeleton
-/// (fixed-density) second derivative used by the analytic Hessian.
+/// (fixed-density) second derivative used by the analytic Hessian. Hartree/Bohr.
 pub fn fixed_density_gradient(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -634,7 +670,7 @@ pub fn fixed_density_gradient(
 /// [`fixed_density_gradient`] with explicit options, which is what carries the periodic
 /// settings. A periodic system needs them: the pair enumeration, the monopole subtraction, and
 /// the long-range Ewald force all come from there, and defaulting them silently would
-/// differentiate a different energy than the one that was computed.
+/// differentiate a different energy than the one that was computed. Hartree/Bohr.
 pub fn fixed_density_gradient_with(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -642,11 +678,12 @@ pub fn fixed_density_gradient_with(
     options: &Pm7Options,
 ) -> Result<Vec<Vec3>> {
     fixed_density_gradient_blocks(molecule, params, TranslatedDensity::Uniform(p), options)
-        .map(|r| r.0)
+        .map(|r| in_hartree(r.0))
 }
 
 /// [`fixed_density_gradient_with`] over a possibly translation-resolved density, returning the
-/// virial alongside the gradient.
+/// virial alongside the gradient. A building block of the stress as well, and so in **eV/Bohr** and
+/// eV.
 ///
 /// A k-point run must come through here with [`TranslatedDensity::Bloch`]: its `P(T)` decays with
 /// distance, and the resonance and exchange terms contract the block at the translation they act
@@ -661,8 +698,8 @@ pub fn fixed_density_gradient_blocks(
     match options.pbc_for(molecule) {
         None => {
             let mut gradient = crate::repulsion::core_core_gradient(molecule, params)?;
-            let elec =
-                electronic_gradient_fixed_density(molecule, params, &basis, density.onsite())?;
+            let uniform = GradientDensity::Translated(TranslatedDensity::Uniform(density.onsite()));
+            let (elec, _) = electronic_gradient_generic(molecule, params, &basis, uniform, None)?;
             for (g, e) in gradient.iter_mut().zip(&elec) {
                 *g += *e;
             }
@@ -953,21 +990,27 @@ fn mulliken_charges(
         .collect()
 }
 
-/// Electronic part of the closed-form gradient at fixed density `p` (dual-number contraction).
+/// eV/Bohr to Hartree/Bohr.
+fn in_hartree(gradient: Vec<Vec3>) -> Vec<Vec3> {
+    gradient.into_iter().map(|g| g * EV_TO_HARTREE).collect()
+}
+
+/// Electronic part of the closed-form gradient at fixed density `p` (dual-number contraction), in
+/// Hartree/Bohr.
 pub fn electronic_gradient_fixed_density(
     molecule: &Molecule,
     params: &Pm7Parameters,
     basis: &Basis,
     p: &Matrix,
 ) -> Result<Vec<Vec3>> {
-    Ok(electronic_gradient_generic(
+    electronic_gradient_generic(
         molecule,
         params,
         basis,
         GradientDensity::Translated(TranslatedDensity::Uniform(p)),
         None,
-    )?
-    .0)
+    )
+    .map(|r| in_hartree(r.0))
 }
 
 /// The molecular fixed-density gradient, straight off a divide-and-conquer density.
@@ -977,22 +1020,105 @@ pub fn electronic_gradient_fixed_density(
 /// atoms — at the one step after the linear-scaling SCF had already finished. Nothing about the
 /// pair loop needed that: every read it makes is block-local.
 ///
-/// Molecular only, because divide and conquer is. Core–core repulsion and the post-SCF
-/// corrections depend on positions alone and are added by the caller.
+/// `spin` is `P^α − P^β` for an unrestricted density, which only the exchange term sees. Core–core
+/// repulsion and the post-SCF corrections depend on positions alone and are added by the caller, in
+/// the same **eV/Bohr** this is in.
 pub fn electronic_gradient_sparse(
     molecule: &Molecule,
     params: &Pm7Parameters,
     basis: &Basis,
     density: &crate::dandc::SparseDensity,
+    spin: Option<&crate::dandc::SparseDensity>,
 ) -> Result<Vec<Vec3>> {
     Ok(electronic_gradient_generic(
         molecule,
         params,
         basis,
-        GradientDensity::Sparse(density),
+        GradientDensity::Sparse(density, spin),
         None,
     )?
     .0)
+}
+
+/// Gradient **and virial** of a periodic cell at a divide-and-conquer density: core–core and
+/// electronic, without the post-SCF corrections.
+///
+/// The Coulomb monopoles go back through the Ewald sum of the net charges, as in the exact path.
+/// The exchange monopoles do not. The exact path sums them over the Born–von Kármán torus its k mesh
+/// stands for; a divide-and-conquer density is that of the crystal itself, resolved by image and
+/// zero beyond the buffer, so its exchange is a finite sum over the pairs it stores.
+pub(crate) fn sparse_gradient_periodic(
+    molecule: &Molecule,
+    params: &Pm7Parameters,
+    basis: &Basis,
+    density: &crate::dandc::SparseDensity,
+    spin: Option<&crate::dandc::SparseDensity>,
+    pbc: &crate::pbc::PbcOptions,
+) -> Result<(Vec<Vec3>, crate::math::Mat3)> {
+    let cell = molecule.cell.expect("periodic");
+    let (mut gradient, mut virial) =
+        crate::repulsion::core_core_gradient_periodic(molecule, params, pbc)?;
+    let mut add = |(g, v): (Vec<Vec3>, crate::math::Mat3)| {
+        for (dst, src) in gradient.iter_mut().zip(&g) {
+            *dst += *src;
+        }
+        virial = virial.plus(&v);
+    };
+    add(electronic_gradient_generic(
+        molecule,
+        params,
+        basis,
+        GradientDensity::Sparse(density, spin),
+        Some(pbc),
+    )?);
+
+    let positions: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
+    let charges = molecule
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(a, atom)| Ok(params.element(atom.z)?.core_charge - density.population(a)))
+        .collect::<Result<Vec<f64>>>()?;
+    let ep = crate::pbc::EwaldParameters::new(
+        &cell,
+        positions.len(),
+        pbc.ewald_accuracy,
+        pbc.ewald_alpha,
+    );
+    let coulomb = crate::pbc::ewald::ewald(&cell, &positions, &charges, &ep, pbc)?;
+    add((coulomb.gradient, coulomb.virial));
+
+    // `E = ½ Σ_{A,B,T} c_AB(T) / |R_B + T − R_A|` with `c = −½ Σ (P² + S²)`, every pair stored once
+    // from each end.
+    let square = |block: crate::dandc::BlockView<'_>, na: usize, nb: usize| -> f64 {
+        if block.is_empty() {
+            return 0.0;
+        }
+        (0..na)
+            .flat_map(|i| (0..nb).map(move |j| (i, j)))
+            .map(|(i, j)| block.get(i, j) * block.get(i, j))
+            .sum()
+    };
+    let mut exchange = vec![Vec3::zero(); positions.len()];
+    let mut exchange_virial = crate::math::Mat3::zero();
+    for (a, b, t, block) in density.iter() {
+        if a == b && t == [0, 0, 0] {
+            continue;
+        }
+        let (na, nb) = (basis.atom_norb[a], basis.atom_norb[b]);
+        let mut sum = square(block, na, nb);
+        if let Some(spin) = spin {
+            sum += square(spin.block_at(a, b, t), na, nb);
+        }
+        let d = positions[b] + cell.translation(t) - positions[a];
+        let r = d.norm();
+        let force = d * (0.5 * 0.5 * sum * crate::constants::PM7_EV / (r * r * r));
+        exchange[b] += force;
+        exchange[a] -= force;
+        exchange_virial = exchange_virial.plus(&crate::math::Mat3::outer(force, d));
+    }
+    add((exchange, exchange_virial));
+    Ok((gradient, virial))
 }
 
 /// One density element, read without materializing an `N_ao × N_ao` matrix.
@@ -1005,7 +1131,8 @@ pub fn electronic_gradient_sparse(
 #[derive(Clone, Copy)]
 enum PairDensity<'a> {
     Dense(&'a Matrix),
-    Sparse(&'a crate::dandc::SparseDensity),
+    /// The blocks between the home cell and the cell at the given translation.
+    Sparse(&'a crate::dandc::SparseDensity, [i32; 3]),
 }
 
 impl PairDensity<'_> {
@@ -1013,9 +1140,9 @@ impl PairDensity<'_> {
     fn get(&self, basis: &Basis, i: usize, j: usize) -> f64 {
         match self {
             Self::Dense(m) => m[(i, j)],
-            Self::Sparse(s) => {
+            Self::Sparse(s, t) => {
                 let (a, b) = (basis.aos[i].atom, basis.aos[j].atom);
-                let block = s.block(a, b);
+                let block = s.block_at(a, b, *t);
                 if block.is_empty() {
                     // Outside the buffer the two atoms share no density block. That is not an
                     // approximation introduced here: it is the same zero the divide-and-conquer
@@ -1033,26 +1160,37 @@ impl PairDensity<'_> {
 /// What the pair loop reads its density from.
 ///
 /// `Translated` carries the ordinary dense (and, for a k mesh, translation-resolved) density.
-/// `Sparse` carries a divide-and-conquer density directly. Divide and conquer is molecular, so the
-/// sparse arm needs no translation index — there is only `T = 0`.
+/// `Sparse` carries a divide-and-conquer density directly, which is resolved by image already, and
+/// the spin density `P^α − P^β` of an unrestricted one.
 #[derive(Clone, Copy)]
 enum GradientDensity<'a> {
     Translated(TranslatedDensity<'a>),
-    Sparse(&'a crate::dandc::SparseDensity),
+    Sparse(
+        &'a crate::dandc::SparseDensity,
+        Option<&'a crate::dandc::SparseDensity>,
+    ),
 }
 
 impl<'a> GradientDensity<'a> {
     fn onsite(&self) -> PairDensity<'a> {
         match self {
             Self::Translated(d) => PairDensity::Dense(d.onsite()),
-            Self::Sparse(s) => PairDensity::Sparse(s),
+            Self::Sparse(s, _) => PairDensity::Sparse(s, [0, 0, 0]),
         }
     }
 
     fn at(&self, t: [i32; 3]) -> PairDensity<'a> {
         match self {
             Self::Translated(d) => PairDensity::Dense(d.at(t)),
-            Self::Sparse(s) => PairDensity::Sparse(s),
+            Self::Sparse(s, _) => PairDensity::Sparse(s, t),
+        }
+    }
+
+    /// The spin density at translation `t`, where it is carried separately.
+    fn spin_at(&self, t: [i32; 3]) -> Option<PairDensity<'a>> {
+        match self {
+            Self::Sparse(_, Some(s)) => Some(PairDensity::Sparse(s, t)),
+            _ => None,
         }
     }
 }
@@ -1063,6 +1201,8 @@ impl<'a> GradientDensity<'a> {
 /// NDDO energy depends on the nuclei only through the pair displacements. That is also why the
 /// stress needs no Pulay term: the NDDO basis is orthonormal and carries no dependence on the
 /// cell.
+///
+/// In eV/Bohr and eV, unlike [`electronic_gradient_fixed_density`].
 pub fn electronic_gradient_periodic(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -1087,18 +1227,15 @@ fn electronic_gradient_generic(
     pbc: Option<&crate::pbc::PbcOptions>,
 ) -> Result<(Vec<Vec3>, crate::math::Mat3)> {
     let p = density.onsite();
-    use crate::pbc::{PairList, PbcMode};
+    use crate::pbc::PbcMode;
     use rayon::prelude::*;
     let nat = molecule.atoms.len();
-    let has_any_d = molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = params.uses_d_kernel(molecule);
 
     // The same pair enumeration and the same filtering as the core/Fock build, so the gradient
     // differentiates exactly the energy that was computed rather than a nearby one.
     let cutoff = pbc.map(|o| o.short_range_cutoff).unwrap_or(f64::INFINITY);
-    let list = PairList::cached(molecule, cutoff);
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, cutoff)?;
     let subtract_monopole = matches!(pbc.map(|o| o.mode), Some(PbcMode::Ewald));
 
     // Parallelize the expensive per-pair dual-integral build; scatter the small contributions
@@ -1123,10 +1260,27 @@ fn electronic_gradient_generic(
             let pt = density.at(t);
             let ea = params.element(molecule.atoms[a].z)?;
             let eb = params.element(molecule.atoms[b].z)?;
+            if subtract_monopole && pair.r > crate::pbc::FEATHER_RANGE_BOHR {
+                // Everything but the resonance is the Ewald sum's out here.
+                let s = crate::pbc::reach::far_overlap_dual(ea, eb, d)?;
+                let (oa, ob) = (basis.atom_offset[a], basis.atom_offset[b]);
+                let mut f = [0.0_f64; 3];
+                for i in 0..basis.atom_norb[a] {
+                    let bi = beta_of(ea, basis.aos[oa + i].orb);
+                    for j in 0..basis.atom_norb[b] {
+                        let bj = beta_of(eb, basis.aos[ob + j].orb);
+                        let coef = pt.get(basis, oa + i, ob + j) * (bi + bj) * pair.weight;
+                        for (ax, fx) in f.iter_mut().enumerate() {
+                            *fx += coef * s[i][j].d[ax];
+                        }
+                    }
+                }
+                return Ok((a, b, f, d));
+            }
             let (te, s) = if pbc.is_some() && pair.r > crate::pbc::FEATHER_RANGE_BOHR {
                 (
                     crate::integrals::point_charge_pair_dual(ea, eb, d),
-                    [[crate::dual::Dual::constant(0.0); 9]; 9],
+                    crate::pbc::reach::far_overlap_dual(ea, eb, d)?,
                 )
             } else {
                 pair_dual(ea, eb, crate::math::Vec3::zero(), d, has_any_d)?
@@ -1148,6 +1302,9 @@ fn electronic_gradient_generic(
             let mut paa = [0.0_f64; 81];
             let mut pbb = [0.0_f64; 81];
             let mut pab = [0.0_f64; 81];
+            // `Σ_σ P^σ P^σ = ½ (P P + S S)`, so an unrestricted density adds its spin density to
+            // the exchange and leaves the rest of the expression alone.
+            let mut sab = [0.0_f64; 81];
             for i in 0..na {
                 for j in 0..na {
                     paa[i * na + j] = p.get(basis, oa + i, oa + j);
@@ -1161,6 +1318,14 @@ fn electronic_gradient_generic(
             for i in 0..na {
                 for j in 0..nb {
                     pab[i * nb + j] = pt.get(basis, oa + i, ob + j);
+                }
+            }
+            let spin = density.spin_at(t);
+            if let Some(spin) = &spin {
+                for i in 0..na {
+                    for j in 0..nb {
+                        sab[i * nb + j] = spin.get(basis, oa + i, ob + j);
+                    }
                 }
             }
             let pop_a: f64 = (0..na).map(|k| paa[k * na + k]).sum();
@@ -1199,7 +1364,10 @@ fn electronic_gradient_generic(
                         for si in 0..nb {
                             let dw = te.two_e(mu, nu, la, si).d;
                             let coul = paa[mu * na + nu] * pbb[la * nb + si];
-                            let exch = -0.5 * pab[mu * nb + la] * pab[nu * nb + si];
+                            let mut exch = -0.5 * pab[mu * nb + la] * pab[nu * nb + si];
+                            if spin.is_some() {
+                                exch -= 0.5 * sab[mu * nb + la] * sab[nu * nb + si];
+                            }
                             let coef = coul + exch;
                             for (ax, fx) in f.iter_mut().enumerate() {
                                 *fx += coef * dw[ax];
@@ -1215,8 +1383,8 @@ fn electronic_gradient_generic(
                 let exch_mono: f64 = (0..na)
                     .flat_map(|mu| (0..nb).map(move |la| (mu, la)))
                     .map(|(mu, la)| {
-                        let x = pab[mu * nb + la];
-                        -0.5 * x * x
+                        let (x, s) = (pab[mu * nb + la], sab[mu * nb + la]);
+                        -0.5 * (x * x + s * s)
                     })
                     .sum();
                 let c =
@@ -1246,15 +1414,18 @@ fn electronic_gradient_generic(
 /// Total closed-form UHF gradient (core-core + spin-resolved electronic) at the converged
 /// open-shell density. `Pα = (P_tot + S)/2`, `Pβ = (P_tot − S)/2` are reconstructed from the
 /// total density and the spin density `S = Pα − Pβ`. Hellmann–Feynman (orthonormal basis).
+/// Hartree/Bohr.
 pub fn fixed_density_gradient_uhf(
     molecule: &Molecule,
     params: &Pm7Parameters,
     scf: &Pm7Result,
 ) -> Result<Vec<Vec3>> {
-    fixed_density_gradient_uhf_with(molecule, params, scf, &Pm7Options::default()).map(|r| r.0)
+    fixed_density_gradient_uhf_with(molecule, params, scf, &Pm7Options::default())
+        .map(|r| in_hartree(r.0))
 }
 
-/// [`fixed_density_gradient_uhf`] with explicit options, and the virial alongside.
+/// [`fixed_density_gradient_uhf`] with explicit options, and the virial alongside: like
+/// [`fixed_density_gradient_blocks`], in **eV/Bohr** and eV.
 ///
 /// Open-shell periodic systems are handled on exactly the same terms as closed-shell ones: the
 /// image enumeration, the monopole subtraction, the Ewald-regularized long-range exchange, and the
@@ -1348,7 +1519,7 @@ pub fn fixed_density_gradient_uhf_with(
 /// Spin-resolved electronic part of the closed-form gradient at fixed densities: resonance,
 /// electron–core attraction, and Coulomb use the **total** density `P_tot`; exchange uses the
 /// **same-spin** densities `Pα`, `Pβ` (`−[Pα_μλ Pα_νσ + Pβ_μλ Pβ_νσ](μν|λσ)`). Reduces to the
-/// RHF form when `Pα = Pβ = P_tot/2`.
+/// RHF form when `Pα = Pβ = P_tot/2`. Hartree/Bohr.
 pub fn electronic_gradient_fixed_density_spin(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -1357,7 +1528,7 @@ pub fn electronic_gradient_fixed_density_spin(
     pa: &Matrix,
     pb: &Matrix,
 ) -> Result<Vec<Vec3>> {
-    Ok(electronic_gradient_spin_generic(
+    electronic_gradient_spin_generic(
         molecule,
         params,
         basis,
@@ -1365,8 +1536,8 @@ pub fn electronic_gradient_fixed_density_spin(
         TranslatedDensity::Uniform(pa),
         TranslatedDensity::Uniform(pb),
         None,
-    )?
-    .0)
+    )
+    .map(|r| in_hartree(r.0))
 }
 
 fn electronic_gradient_spin_generic(
@@ -1379,15 +1550,12 @@ fn electronic_gradient_spin_generic(
     pbc: Option<&crate::pbc::PbcOptions>,
 ) -> Result<(Vec<Vec3>, crate::math::Mat3)> {
     let pt = total.onsite();
-    use crate::pbc::{PairList, PbcMode};
+    use crate::pbc::PbcMode;
     use rayon::prelude::*;
     let nat = molecule.atoms.len();
-    let has_any_d = molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = params.uses_d_kernel(molecule);
     let cutoff = pbc.map(|o| o.short_range_cutoff).unwrap_or(f64::INFINITY);
-    let list = PairList::cached(molecule, cutoff);
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, cutoff)?;
     let subtract_monopole = matches!(pbc.map(|o| o.mode), Some(PbcMode::Ewald));
     let contribs: Result<Vec<(usize, usize, [f64; 3], Vec3)>> = list
         .pairs
@@ -1405,10 +1573,27 @@ fn electronic_gradient_spin_generic(
             let (ptt, pa, pb) = (total.at(t), alpha.at(t), beta.at(t));
             let ea = params.element(molecule.atoms[a].z)?;
             let eb = params.element(molecule.atoms[b].z)?;
+            if subtract_monopole && pair.r > crate::pbc::FEATHER_RANGE_BOHR {
+                // Everything but the resonance is the Ewald sum's out here.
+                let s = crate::pbc::reach::far_overlap_dual(ea, eb, d)?;
+                let (oa, ob) = (basis.atom_offset[a], basis.atom_offset[b]);
+                let mut f = [0.0_f64; 3];
+                for i in 0..basis.atom_norb[a] {
+                    let bi = beta_of(ea, basis.aos[oa + i].orb);
+                    for j in 0..basis.atom_norb[b] {
+                        let bj = beta_of(eb, basis.aos[ob + j].orb);
+                        let coef = ptt[(oa + i, ob + j)] * (bi + bj) * pair.weight;
+                        for (ax, fx) in f.iter_mut().enumerate() {
+                            *fx += coef * s[i][j].d[ax];
+                        }
+                    }
+                }
+                return Ok((a, b, f, d));
+            }
             let (te, s) = if pbc.is_some() && pair.r > crate::pbc::FEATHER_RANGE_BOHR {
                 (
                     crate::integrals::point_charge_pair_dual(ea, eb, d),
-                    [[crate::dual::Dual::constant(0.0); 9]; 9],
+                    crate::pbc::reach::far_overlap_dual(ea, eb, d)?,
                 )
             } else {
                 pair_dual(ea, eb, Vec3::zero(), d, has_any_d)?
@@ -1539,7 +1724,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for (ga, gn) in a.gradient.iter().zip(&n.gradient) {
             for k in 0..3 {
-                max_delta = max_delta.max((ga.get(k) - gn.get(k)).abs());
+                max_delta = max_delta.max((ga.get(k) - gn.get(k)).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("analytic-vs-numerical gradient max delta = {max_delta:.3e} eV/Bohr");
@@ -1564,7 +1749,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for (gc, gn) in cf.gradient.iter().zip(&n.gradient) {
             for k in 0..3 {
-                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs());
+                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("closed-form-vs-numerical gradient max delta = {max_delta:.3e} eV/Bohr");
@@ -1591,7 +1776,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for (gc, gn) in cf.gradient.iter().zip(&n.gradient) {
             for k in 0..3 {
-                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs());
+                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("d-shell closed-form-vs-numerical gradient max delta = {max_delta:.3e} eV/Bohr");
@@ -1621,7 +1806,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for (gc, gn) in cf.gradient.iter().zip(&n.gradient) {
             for k in 0..3 {
-                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs());
+                max_delta = max_delta.max((gc.get(k) - gn.get(k)).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("UHF closed-form-vs-numerical gradient max delta = {max_delta:.3e}");

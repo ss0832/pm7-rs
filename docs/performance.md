@@ -11,7 +11,8 @@ Timings are the **minimum of three runs** on 16 logical cores (Windows 11, rustc
 not mean, because the failure mode of a loaded machine is one-sided: a run can be slowed
 arbitrarily and never speeded. Even so they bounce by tens of percent — the 482-atom
 divide-and-conquer point read 17.3 s once and 9.5 s the next time — so treat the exponents as the
-result and the absolute times as indicative.
+result and the absolute times as indicative. The tables were measured with the versions that the sections name, up to 0.2.4,
+and not again for 1.0.0. `CHANGELOG.md` says what changed since.
 
 **If a number here looks wrong, check what else is running before believing it.** A measurement
 taken while an unrelated training job had the machine at 100 % showed a change making the Hessian
@@ -155,9 +156,10 @@ is no reduction whose order a thread count could change.
 
 `tests/determinism.rs` runs a molecular gradient, an analytic Hessian, a k-point energy and a
 divide-and-conquer SCF inside rayon pools of 1, 2 and 7 threads and compares **bit patterns**. The
-"thread count never changes the numbers" claim in [theory.md](theory.md) had nothing behind it
+claim that the thread count does not change them had nothing behind it
 until now, which is exactly the sort of promise that holds until one `par_iter().sum()` slips in
-and then fails only on someone else's machine.
+and then fails only on someone else's machine. The systems are small ones, whose matrices are diagonalized
+on one thread; larger ones differ in the last bits ([theory.md](theory.md#numerics)).
 
 ## Molecular
 
@@ -353,18 +355,9 @@ Getting there took three fixes, each found by measuring rather than by reading t
 
 ### What is still not linear
 
-Stated rather than hidden:
-
-* **The far field for a molecule** is a direct `O(N²)` charge sum, hoisted so it runs once per SCF
-  iteration rather than once per subsystem. At 5 000 atoms that is 2.5e7 operations per iteration,
-  which is not the bottleneck; past roughly 10⁴ atoms it becomes one. A Barnes–Hut or fast
-  multipole treatment would remove it. For a periodic cell the Ewald sum already handles it better.
-* **`dandc_derivatives` densifies the sparse density** to reuse the existing pair loops, which is
-  `O(N²)` in memory. That bounds the size a gradient can be taken for, well below the size an
-  energy can. Teaching the gradient loops to read pair blocks directly is the fix; they are already
-  organized by pair, so it is mechanical rather than structural.
-* **`PairList::build`** enumerates all pairs to apply its cutoff. It is `O(N²)` and shared with the
-  ordinary SCF path.
+**The far field for a molecule** is a direct `O(N²)` charge sum, hoisted so it runs once per SCF
+iteration rather than once per subsystem. At 5 000 atoms that is 2.5e7 operations per iteration,
+which is not the bottleneck; past roughly 10⁴ atoms it becomes one. For a periodic cell the Ewald sum handles it better.
 
 ## SCF convergence
 
@@ -403,7 +396,7 @@ instability — and no DIIS variant addresses it, because it is a preconditionin
 standard treatment is **Kerker** damping of the small-`G` residual components alongside
 Pulay/Broyden.
 
-So the identified next step was CDIIS for the tail and Kerker for the cause: the same two-stage
+That pointed to CDIIS for the tail and Kerker for the cause: the same two-stage
 shape as A-DIIS → CDIIS, with the right early-stage tool for a solid. A-DIIS itself ranks lowest of
 the three — it needs `E[P]`, which is available, but its job is escaping bad basins, and a gapped
 insulator started from a sensible guess rarely needs that.
@@ -415,7 +408,7 @@ out to be **stiff** — the residual falling 0.993 to 0.9993 per step, monotonic
 oscillation at all — and the residual splits with the **charge channel best converged of the three**.
 Kerker preconditions exactly that channel. Building it would have been shipping a knob aimed at the
 wrong half of the problem in order to satisfy a plan written before the measurement. See
-[the mixer bugs](#two-real-bugs-in-the-periodic-density-mixer) for what the measurement did find, and
+[the measurement](#023-the-scf-diagnosis-above-was-aimed-at-the-wrong-channel) for what the measurement did find, and
 `docs/scope.md` for the smearing fallback that handles the stiff case.
 
 ### 0.2.3: the periodic pair list stops being quadratic — above 32 atoms
@@ -504,7 +497,7 @@ that the release's own data says points the wrong way. The stiff cases are handl
 entropy-gated smearing fallback instead, which is measured: ZnS converges in 19 iterations at a
 0.05 eV width and not at all without, across a 6.4 eV gap where a smearing cannot change the answer.
 
-## v0.2.1: what changed, what was rejected, and what is still open
+## v0.2.1: what changed, and what was rejected
 
 **Memory order, which is the one that was asked for.** `dandc_derivatives` reads the sparse
 density directly instead of calling `to_dense()` first. That removed an `N_ao²` allocation — about
@@ -513,8 +506,8 @@ it put a quadratic memory bound on a method whose entire purpose is to avoid one
 pair loop makes is block-local, so nothing about it needed the dense form; the blocks are now
 copied into small per-pair arrays, which is also better for cache than striding an `N_ao × N_ao`
 matrix in the innermost of four nested loops. `tests/dandc.rs` pins the sparse result against the
-densified one to `10⁻⁹` relative. Periodic divide and conquer would need a translation-resolved
-sparse density, which does not exist, so it keeps the dense path.
+densified one to `10⁻⁹` relative. Periodic divide and conquer reads
+the same structure, whose blocks are labelled by the lattice translation between the two atoms.
 
 **Parallelism, with the determinism discipline.** `scatter_density` now runs over a fixed partition
 of subsystems with per-chunk `SparseDensity` accumulators folded back **in chunk order**, so the
@@ -543,19 +536,18 @@ to stop a rattled Γ-point cell converging inside its iteration budget —
 worth an SCF that does not converge, and the algebraic identity being exact on paper is not the
 same as the two expressions being interchangeable in floating point.
 
-### Still open, and why
+### Left as it is, and why
 
 * **The molecular point-charge collapse.** Past the 7 Å feather range a two-centre block is its
   point-charge monopole, and the periodic path already exploits that (`hamiltonian.rs`). Doing the
   same for molecules would turn `n_a²n_b²` block work into one scalar for most pairs of a large
   molecule. It is **not implemented**, for two reasons that are worth stating rather than
   gesturing at. First, it is not exact: the branch also drops the resonance `β·S` term, which is
-  about `10⁻¹¹` eV at 7 Å — negligible, but not zero, so enabling it by default would move every
-  published molecular number on a premise that does not hold. Second, the collapse must be applied
+  about `10⁻¹¹` eV at 7 Å for first-row atoms and electron-volts for the alkali metals (K₂: 14 eV),
+  so the premise does not hold. Second, the collapse must be applied
   **identically** in the core build, the closed-shell and unrestricted gradients, and the molecular
   Hessian, or the energy and its derivatives are computed from different Hamiltonians; the
-  molecular Hessian has no such branch today. It belongs behind an opt-in flag with its residual
-  measured, not switched on quietly. `examples/collapse_reach.rs` prints how much of a molecule's
+  molecular Hessian has no such branch today. `examples/collapse_reach.rs` prints how much of a molecule's
   pair work is actually past the feather range, which is the number that decides whether three new
   implementations are worth writing.
 * ~~**`PairList` caching.**~~ **Done**, and this entry was stale when it was written:
@@ -594,7 +586,7 @@ what stops the next person re-deriving them.
   `Pm7Parameters::shared` hands back the cached copy without even cloning.
 * **`PairTwoElecG::w` flattening** was already done in v0.1.2 — a `Vec<Vec<S>>` costs one allocation
   per bra pair and a pointer chase per read.
-* **The `G:U` GEMM**, planned for this release, is 0.1 % of a Hessian. Not done, and the profile
+* **The `G:U` GEMM** is 0.1 % of a Hessian. Not done, and the profile
   above is why.
 * **The `rotfix` frame-singularity fallback** costs nothing measurable: it triggers only inside a
   0.8° window around each singular axis. Its exact replacement (Wigner-matrix conjugation) is

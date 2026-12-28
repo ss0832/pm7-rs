@@ -26,13 +26,13 @@
 //! few times `10^-9` eV out of `-479`, which is SCF noise, and it produced a "reference" that
 //! moved by a factor of three when the density tolerance changed.
 
+mod ev_units;
+use ev_units::closed_form_gradient;
 use pm7_rs::constants::ANGSTROM_TO_BOHR;
 use pm7_rs::dfpt::{born_and_dielectric, DfptOptions};
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{
-    closed_form_gradient, Atom, Cell, ExternalField, Molecule, Pm7Options, Pm7Parameters,
-};
+use pm7_rs::{Atom, Cell, ExternalField, Molecule, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::method("pm7-".parse().unwrap()).unwrap()
@@ -41,7 +41,7 @@ fn params() -> Pm7Parameters {
 fn options(mesh: KMesh) -> Pm7Options {
     Pm7Options {
         method: "pm7-".parse().unwrap(),
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 800,
         pbc: Some(PbcOptions {
@@ -151,8 +151,8 @@ fn a_transverse_born_charge_matches_a_finite_field() {
     let h = 2.0e-3; // V/Angstrom, across the chain
     let mut plus = base.clone();
     let mut minus = base.clone();
-    plus.field = Some(ExternalField::new(0.0, h, 0.0));
-    minus.field = Some(ExternalField::new(0.0, -h, 0.0));
+    plus.field = Some(ExternalField::from_volts_per_angstrom(0.0, h, 0.0));
+    minus.field = Some(ExternalField::from_volts_per_angstrom(0.0, -h, 0.0));
     let gp = closed_form_gradient(&molecule, &params(), &plus).expect("gradient");
     let gm = closed_form_gradient(&molecule, &params(), &minus).expect("gradient");
 
@@ -197,16 +197,16 @@ fn the_transverse_polarizability_matches_a_finite_field() {
     let h = 1.0e-2;
     let mu_y_e_bohr = |fy: f64| {
         let mut o = base.clone();
-        o.field = Some(ExternalField::new(0.0, fy, 0.0));
+        o.field = Some(ExternalField::from_volts_per_angstrom(0.0, fy, 0.0));
         pm7_rs::run_pm7(&molecule, &params(), &o)
             .expect("scf")
             .dipole
             .total()
             .y
-            / pm7_rs::constants::AU_DIPOLE_TO_DEBYE
     };
-    // `f_internal = F[V/Angstrom] * a0`, so the derivative in internal units divides by that.
-    let found = (mu_y_e_bohr(h) - mu_y_e_bohr(-h)) / (2.0 * h * pm7_rs::constants::PM7_A0);
+    // The atomic unit of field is Hartree/(e·Bohr).
+    let found = (mu_y_e_bohr(h) - mu_y_e_bohr(-h))
+        / (2.0 * h / pm7_rs::constants::HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM);
     let expected = out.polarizability.get(1, 1);
     assert!(
         (found - expected).abs() < 1.0e-6 * expected.abs(),
@@ -215,7 +215,7 @@ fn the_transverse_polarizability_matches_a_finite_field() {
     // Not two zeros agreeing: a real system polarizes. Under convention C-1 `E = E_0 + f.mu`, so
     // second-order perturbation theory lowering the energy makes this derivative negative.
     assert!(
-        expected < -1.0e-6,
+        expected < -1.0e-2,
         "a transverse polarizability should be substantial and negative under C-1, got {expected:.3e}"
     );
 }
@@ -428,9 +428,9 @@ fn the_born_charges_are_intensive() {
     }
 }
 
-/// The LO–TO term is 3-D only, needs a direction, and is positive semi-definite along it.
+/// The LO–TO term vanishes in a chain, needs a direction, and is positive semi-definite along it.
 #[test]
-fn the_lo_to_term_needs_three_dimensions_and_a_direction() {
+fn the_lo_to_term_needs_a_direction_the_crystal_repeats_in() {
     let chain = born_and_dielectric(
         &hf_chain(),
         &params(),
@@ -438,9 +438,12 @@ fn the_lo_to_term_needs_three_dimensions_and_a_direction() {
         &DfptOptions::default(),
     )
     .expect("chain");
-    // A 1-D cell has no volume, so the non-analytic term is refused rather than invented.
-    let message = chain.non_analytic().unwrap_err().to_string();
-    assert!(message.contains("3-D"), "{message}");
+    // The field of a polarization wave on a line dies with `q`, so nothing splits at `q = 0`; and a
+    // wavevector across the chain is not one.
+    let na = chain.non_analytic().unwrap();
+    let along = na.matrix([1.0, 0.0, 0.0]).unwrap();
+    assert!((0..along.n).all(|i| (0..along.n).all(|j| along.get(i, j) == (0.0, 0.0))));
+    assert!(na.matrix([0.0, 1.0, 0.0]).is_err());
 
     let crystal = born_and_dielectric(
         &diamond(),

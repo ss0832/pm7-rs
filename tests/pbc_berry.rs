@@ -54,7 +54,7 @@ fn lif(displace: Option<(usize, usize, f64)>) -> Molecule {
 
 fn options(mesh: usize) -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 500,
         pbc: Some(PbcOptions {

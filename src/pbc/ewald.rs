@@ -124,7 +124,7 @@ impl EwaldParameters {
         // exp(−G²/4α²) ≈ accuracy → G_cut = 2α sqrt(−ln accuracy).
         let g_cut = 2.0 * alpha * s;
 
-        let real_images = cell.image_indices(r_cut, cell_diameter(cell));
+        let real_images = images_reaching(cell, r_cut);
         let g_vectors = reciprocal_vectors(cell, g_cut);
         Self {
             alpha,
@@ -148,7 +148,10 @@ fn reciprocal_vectors(cell: &Cell, g_cut: f64) -> Vec<Vec3> {
     let b = cell.reciprocal_2pi();
     let mut n = [0i32; 3];
     for (k, slot) in n.iter_mut().enumerate().take(dim) {
-        *slot = (g_cut / b[k].norm()).ceil() as i32;
+        // `|G·a_k| = 2π|n_k|`, so `|G| <= g_cut` allows `|n_k|` up to `g_cut |a_k| / 2π`. Dividing
+        // by `|b_k|` instead gives the same bound for an orthogonal cell and a smaller one for a
+        // skewed cell, where it silently drops part of the sum.
+        *slot = (g_cut * cell.vectors()[k].norm() / std::f64::consts::TAU).ceil() as i32;
     }
     let g2 = g_cut * g_cut;
     let mut out = Vec::new();
@@ -168,20 +171,47 @@ fn reciprocal_vectors(cell: &Cell, g_cut: f64) -> Vec<Vec3> {
     out
 }
 
-fn cell_diameter(cell: &Cell) -> f64 {
-    let v = cell.vectors();
-    let dim = v.len();
-    let mut worst = 0.0_f64;
-    for mask in 0..(1usize << dim) {
-        let mut corner = Vec3::zero();
-        for (k, a) in v.iter().enumerate() {
-            if mask & (1 << k) != 0 {
-                corner += *a;
+/// The translation that brings a displacement back to within a cell, zero when it already is.
+///
+/// The stored real-space images cover displacements up to one cell long. A longer one (atoms that
+/// were never wrapped back into the cell) has to be sampled around its own nearest image, or the
+/// near terms of the sum are the ones that go missing.
+fn home_image(cell: &Cell, d: Vec3) -> [i32; 3] {
+    let f = cell.to_fractional(d);
+    let mut n = [0i32; 3];
+    for (slot, value) in n.iter_mut().zip([f.x, f.y, f.z]).take(cell.dim()) {
+        if value.abs() > 1.0 + 1.0e-9 {
+            *slot = -(value.round() as i32);
+        }
+    }
+    n
+}
+
+#[inline]
+fn add3(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// The images that can lie within `r_cut` of a displacement that [`home_image`] has brought back.
+///
+/// Such a displacement is at most one lattice vector long in each direction, and `r_cut` spans
+/// `r_cut |b_k|` layers. A bound from the diameter of the cell instead lists `n²` images for a cell
+/// `n` times as long as it is wide, nearly all of them out of reach.
+fn images_reaching(cell: &Cell, r_cut: f64) -> Vec<[i32; 3]> {
+    let recip = cell.reciprocal();
+    let mut n = [0i32; 3];
+    for (slot, b) in n.iter_mut().zip(recip).take(cell.dim()) {
+        *slot = (r_cut * b.norm() + 1.0 + 1.0e-6).floor() as i32;
+    }
+    let mut out = Vec::new();
+    for i in -n[0]..=n[0] {
+        for j in -n[1]..=n[1] {
+            for k in -n[2]..=n[2] {
+                out.push([i, j, k]);
             }
         }
-        worst = worst.max(corner.norm());
     }
-    worst
+    out
 }
 
 /// The periodic monopole electrostatics of one geometry.
@@ -205,7 +235,7 @@ pub struct EwaldPotential {
     pub total_charge: f64,
 }
 
-/// Compute the periodic monopole energy, per-atom potential, forces, and virial.
+/// Compute the periodic monopole energy, per-atom potential, forces, and virial, in eV and Bohr.
 ///
 /// `charges[A] = q_A` is the net charge on atom `A` (`Z_A − P_A` in NDDO).
 pub fn ewald(
@@ -316,6 +346,7 @@ fn real_space(
     let two_alpha_over_sqrt_pi = 2.0 * alpha / SQRT_PI;
     for a in 0..n {
         for b in a..n {
+            let home = home_image(cell, positions[b] - positions[a]);
             for &t in &params.real_images {
                 if a == b && t == [0, 0, 0] {
                     continue;
@@ -324,7 +355,7 @@ fn real_space(
                 if a == b && !positive_translation(t) {
                     continue;
                 }
-                let d = positions[b] + cell.translation(t) - positions[a];
+                let d = positions[b] + cell.translation(add3(t, home)) - positions[a];
                 let r = d.norm();
                 if r > r_cut || r < 1.0e-12 {
                     continue;
@@ -485,6 +516,27 @@ fn reciprocal_2d(
     }
 }
 
+/// `(e^{Gz} erfc(u), e^{−Gz} erfc(v), w)` with `u = αz + G/2α`, `v = −αz + G/2α` and
+/// `w = exp(−α²z² − G²/4α²)`.
+///
+/// Expanding the squares gives `Gz − u² = −Gz − v² = −(αz)² − (G/2α)²`, so both products are
+/// `erfcx · w`, with a `w` that never exceeds one. That holds while the argument is positive. Of a
+/// negative one `erfcx` grows as `2e^{v²}` and overflows some 26 widths into a thick slab, where `w` has
+/// long underflowed; `erfc(v) = 2 − erfc(−v)` puts the same number as `2e^{−Gz} − erfcx(−v) · w`.
+fn parry_terms(g: f64, alpha: f64, z: f64) -> (f64, f64, f64) {
+    let az = alpha * z;
+    let g2a = g / (2.0 * alpha);
+    let w = (-az * az - g2a * g2a).exp();
+    let term = |argument: f64, exponent: f64| {
+        if argument >= 0.0 {
+            erfcx(argument) * w
+        } else {
+            2.0 * exponent.exp() - erfcx(-argument) * w
+        }
+    };
+    (term(az + g2a, g * z), term(-az + g2a, -g * z), w)
+}
+
 /// The Parry `G ≠ 0` kernel and its derivatives.
 ///
 /// Returns `(value, ∂/∂z, ∂/∂(G·d), ∂/∂G)` for
@@ -492,20 +544,11 @@ fn reciprocal_2d(
 /// where the `∂/∂G` is at fixed `z` and fixed `G·d` (the explicit `G` in the erfc arguments and
 /// in the exponentials); the strain dependence of `G·d` is zero and is not included here.
 ///
-/// With `u = αz + G/2α` and `v = −αz + G/2α`, expanding the squares gives
-/// `Gz − u² = −Gz − v² = −(αz)² − (G/2α)²`. Both products therefore carry the **same**
-/// exponential factor `w = exp(−α²z² − G²/4α²)`, which is never positive, so writing them as
-/// `erfcx(u)·w` and `erfcx(v)·w` keeps everything in range no matter how large `Gz` is.
+/// The two products come from [`parry_terms`].
 fn parry_kernel(g: f64, alpha: f64, z: f64, gdotd: f64) -> (f64, f64, f64, f64) {
     let c = gdotd.cos();
     let s = gdotd.sin();
-    let az = alpha * z;
-    let g2a = g / (2.0 * alpha);
-    let u = az + g2a;
-    let v = -az + g2a;
-    let w = (-az * az - g2a * g2a).exp();
-    let plus = erfcx(u) * w; // e^{Gz} erfc(u)
-    let minus = erfcx(v) * w; // e^{−Gz} erfc(v)
+    let (plus, minus, w) = parry_terms(g, alpha, z);
     let bracket = plus + minus;
     // ∂/∂z. d/dz[e^{Gz}erfc(u)] = G·plus − (2α/√π)·e^{Gz−u²} = G·plus − (2α/√π)·w
     //       d/dz[e^{−Gz}erfc(v)] = −G·minus + (2α/√π)·e^{−Gz−v²} = −G·minus + (2α/√π)·w
@@ -683,11 +726,7 @@ fn wire_kernel_second(g: f64, alpha: f64, rho: f64, quad: &(Vec<f64>, Vec<f64>))
 /// [`parry_kernel`] bakes `cos(G·d)` in, which is fine while the sum is real. A phased sum at
 /// wavevector `q` needs `e^{-iK·d}` instead, so the two have to come apart.
 fn parry_bracket(g: f64, alpha: f64, z: f64) -> (f64, f64, f64) {
-    let az = alpha * z;
-    let g2a = g / (2.0 * alpha);
-    let w = (-az * az - g2a * g2a).exp();
-    let plus = erfcx(az + g2a) * w;
-    let minus = erfcx(-az + g2a) * w;
+    let (plus, minus, w) = parry_terms(g, alpha, z);
     let bracket = plus + minus;
     (
         bracket,
@@ -704,11 +743,7 @@ fn parry_bracket(g: f64, alpha: f64, z: f64) -> (f64, f64, f64) {
 fn parry_kernel_second(g: f64, alpha: f64, z: f64, gdotd: f64) -> (f64, f64, f64) {
     let c = gdotd.cos();
     let s = gdotd.sin();
-    let az = alpha * z;
-    let g2a = g / (2.0 * alpha);
-    let w = (-az * az - g2a * g2a).exp();
-    let plus = erfcx(az + g2a) * w;
-    let minus = erfcx(-az + g2a) * w;
+    let (plus, minus, w) = parry_terms(g, alpha, z);
     let bracket = plus + minus;
     let dz = g * (plus - minus);
     let dzz = g * (g * bracket - 4.0 * alpha * w / SQRT_PI);
@@ -777,8 +812,9 @@ pub fn ewald_pair_hessian_with(
             if c == 0.0 || a == b {
                 continue;
             }
+            let home = home_image(cell, positions[b] - positions[a]);
             for &t in &params.real_images {
-                let d = positions[b] + cell.translation(t) - positions[a];
+                let d = positions[b] + cell.translation(add3(t, home)) - positions[a];
                 let r = d.norm();
                 if r > params.r_cut || r < 1.0e-12 {
                     continue;
@@ -1013,7 +1049,7 @@ fn background(
 
 /// Projector onto the periodic subspace: `Σ_{k<dim} â_k ⊗ â_k` for an orthonormalized basis of
 /// the periodic directions. Used to restrict `δ_ab` to the directions that actually strain.
-fn periodic_projector(cell: &Cell) -> Mat3 {
+pub(crate) fn periodic_projector(cell: &Cell) -> Mat3 {
     let dim = cell.dim();
     let mut basis: Vec<Vec3> = Vec::with_capacity(dim);
     for v in cell.vectors() {
@@ -1109,11 +1145,12 @@ pub fn ewald_pair_matrix_with(
             if coef(a, b) == 0.0 {
                 continue;
             }
+            let home = home_image(cell, positions[b] - positions[a]);
             for &t in &params.real_images {
                 if a == b && (t == [0, 0, 0] || !positive_translation(t)) {
                     continue;
                 }
-                let d = positions[b] + cell.translation(t) - positions[a];
+                let d = positions[b] + cell.translation(add3(t, home)) - positions[a];
                 let r = d.norm();
                 if r > params.r_cut || r < 1.0e-12 {
                     continue;
@@ -1704,11 +1741,12 @@ pub fn ewald_matrix(cell: &Cell, positions: &[Vec3], params: &EwaldParameters) -
     // Real space: erfc(αr)/r over the same pair enumeration `real_space` uses.
     for a in 0..n {
         for b in a..n {
+            let home = home_image(cell, positions[b] - positions[a]);
             for &t in &params.real_images {
                 if a == b && (t == [0, 0, 0] || !positive_translation(t)) {
                     continue;
                 }
-                let d = positions[b] + cell.translation(t) - positions[a];
+                let d = positions[b] + cell.translation(add3(t, home)) - positions[a];
                 let r = d.norm();
                 if r > params.r_cut || r < 1.0e-12 {
                     continue;
@@ -1886,7 +1924,7 @@ fn shifted_reciprocal(cell: &Cell, q: Vec3, g_cut: f64) -> Vec<Vec3> {
     let reach = g_cut + q.norm();
     let mut n = [0i32; 3];
     for (k, slot) in n.iter_mut().enumerate().take(dim) {
-        *slot = (reach / b[k].norm()).ceil() as i32 + 1;
+        *slot = (reach * cell.vectors()[k].norm() / std::f64::consts::TAU).ceil() as i32 + 1;
     }
     let g2 = g_cut * g_cut;
     let mut out = Vec::new();
@@ -1966,8 +2004,9 @@ pub fn ewald_phased(
     // --- real space -------------------------------------------------------------------
     for (i, d) in displacements.iter().enumerate() {
         let slot = &mut out[i];
+        let home = home_image(cell, *d);
         for &t in &params.real_images {
-            let shift = cell.translation(t);
+            let shift = cell.translation(add3(t, home));
             let v = *d + shift;
             let r = v.norm();
             if r < 1.0e-12 || r > params.r_cut {
@@ -2236,8 +2275,9 @@ pub fn ewald_field_matrix(
     for a in 0..n {
         for b in (a + 1)..n {
             let mut acc = Vec3::zero();
+            let home = home_image(cell, positions[b] - positions[a]);
             for &t in &params.real_images {
-                let d = positions[b] + cell.translation(t) - positions[a];
+                let d = positions[b] + cell.translation(add3(t, home)) - positions[a];
                 let r = d.norm();
                 if r > params.r_cut || r < 1.0e-12 {
                     continue;
@@ -2357,8 +2397,9 @@ pub fn ewald_potentials_at(
     // Real space.
     for (i, d) in displacements.iter().enumerate() {
         let self_pair = d.norm2() < 1.0e-20;
+        let home = home_image(cell, *d);
         for &t in &params.real_images {
-            let v = *d + cell.translation(t);
+            let v = *d + cell.translation(add3(t, home));
             let r = v.norm();
             // The `T = 0` term of a zero displacement is the self-interaction, excluded by
             // definition; every other term is kept.

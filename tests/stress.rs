@@ -8,10 +8,12 @@
 //! geometry, a missing Pulay term, a dropped background derivative, or an inconsistency between
 //! the energy's pair enumeration and the gradient's would all show up here.
 
+mod ev_units;
+use ev_units::{analytic_stress, closed_form_gradient};
 use pm7_rs::cell::Cell;
 use pm7_rs::math::{Mat3, Vec3};
 use pm7_rs::pbc::PbcOptions;
-use pm7_rs::{analytic_stress, closed_form_gradient, run_pm7, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{run_pm7, Molecule, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::standard().unwrap()
@@ -25,7 +27,7 @@ fn options() -> Pm7Options {
     Pm7Options {
         // Tighten the SCF: a finite difference of a loosely converged energy is dominated by the
         // convergence noise, not by the derivative.
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-10,
         pbc: Some(PbcOptions::default()),
         ..Pm7Options::default()
@@ -380,7 +382,7 @@ fn charged_cell_stress_matches_finite_difference() {
     let opts = Pm7Options {
         charge: 1.0,
         multiplicity: 2,
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-10,
         pbc: Some(PbcOptions::default()),
         ..Pm7Options::default()
@@ -442,7 +444,10 @@ fn hydrostatic_pressure_matches_minus_de_by_dv() {
         -dedv
     );
     // And the GPa conversion must be self-consistent.
-    let gpa = out.pressure_gpa(&mol).unwrap();
+    let gpa = pm7_rs::analytic_stress(&mol, &params(), &opts, &scf)
+        .unwrap()
+        .pressure_gpa(&mol)
+        .unwrap();
     assert!(
         (gpa - pressure * pm7_rs::stress::EV_PER_BOHR3_TO_GPA).abs() < 1e-9,
         "GPa conversion inconsistent"
@@ -455,4 +460,25 @@ fn stress_is_only_defined_for_a_periodic_system() {
     let opts = Pm7Options::default();
     let scf = run_pm7(&mol, &params(), &opts).unwrap();
     assert!(analytic_stress(&mol, &params(), &opts, &scf).is_err());
+}
+
+/// An open shell on a k mesh: the two spin densities differ between cells as well as inside one.
+#[test]
+fn an_open_shell_on_a_k_mesh_has_the_derivatives_of_its_energy() {
+    let a = a0();
+    let atom = |z: u8, x: f64, y: f64| pm7_rs::Atom {
+        z,
+        position: Vec3::new(x * a, y * a, 0.1 * y * a),
+    };
+    // Hydroxyl radicals in a row, near enough to share electrons.
+    let chain = Molecule::new(vec![atom(8, 0.0, 0.0), atom(1, 0.55, 0.78)])
+        .with_cell(Cell::new(&[Vec3::new(2.3 * a, 0.0, 0.0)]).unwrap());
+    let options = Pm7Options {
+        multiplicity: 2,
+        ..kpoint_options([3, 1, 1])
+    };
+    let scf = run_pm7(&chain, &params(), &options).unwrap();
+    assert!(scf.unrestricted && scf.bloch_spin_density.is_some());
+    check_stress_with(&chain, "hydroxyl chain, 3x1x1, doublet", 3.0e-4, &options);
+    check_gradient_with(&chain, "hydroxyl chain, 3x1x1, doublet", 3.0e-4, &options);
 }

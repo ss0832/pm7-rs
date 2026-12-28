@@ -38,7 +38,6 @@ pub trait HbScalar:
     fn powf(self, x: f64) -> Self;
     fn cos(self) -> Self;
     fn acos(self) -> Self;
-    fn abs(self) -> Self;
     /// Whichever of `self`/`other` has the smaller value, carrying its derivatives.
     fn min(self, other: Self) -> Self;
     /// Whichever of `self`/`other` has the larger value, carrying its derivatives.
@@ -84,10 +83,6 @@ impl HbScalar for f64 {
     #[inline]
     fn acos(self) -> Self {
         f64::acos(self)
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        f64::abs(self)
     }
     #[inline]
     fn min(self, other: Self) -> Self {
@@ -178,14 +173,6 @@ impl HbScalar for crate::dual::Dual {
                 0.0
             },
         )
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        if self.v >= 0.0 {
-            self
-        } else {
-            -self
-        }
     }
     #[inline]
     fn min(self, other: Self) -> Self {
@@ -444,14 +431,6 @@ impl<const N: usize> HbScalar for Dual2N<N> {
             self.chain(val, d1, d2)
         } else {
             self.chain(val, 0.0, 0.0)
-        }
-    }
-    #[inline]
-    fn abs(self) -> Self {
-        if self.v >= 0.0 {
-            self
-        } else {
-            -self
         }
     }
     #[inline]

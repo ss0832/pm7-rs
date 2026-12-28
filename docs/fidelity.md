@@ -66,7 +66,7 @@ MOPAC builds a packed one-centre integral matrix `w(ilim, ilim)` in `wstore` and
 | `w(2,2) w(4,4) w(7,7)` | `hsp` | `(s pᵢ \| s pᵢ)` | match |
 | `w(5,5) w(8,8) w(9,9)` | `½(gpp − gp2)` | `(pᵢ pⱼ \| pᵢ pⱼ), i ≠ j` | match |
 | every other entry | `0` (the matrix is zeroed first, `mndod.F90` `wstore`) | falls through to `0.0` | match |
-| `ilim > 10` d block, filled from `repd` via `intij/intkl/intrep` | | `elem.dshell.onecenter` (45×45) | match in structure; the numeric `repd` table is covered by the residual entry below |
+| `ilim > 10` d block, filled from `repd` via `intij/intkl/intrep` | | `elem.dshell.onecenter` (45×45) | match in structure; the numbers are covered by the oracle |
 | H (`natorb == 1`): only `w(1,1) = gss` | `wstore` guards the p/d fill on `natorb(ni) > 2` | Rust `n == 1` reaches only `(0,0,0,0)` | match |
 
 **Conclusion:** the zeros returned by `oc_two_electron` are genuine MOPAC zeros. The second
@@ -89,8 +89,7 @@ MOPAC: `.mopac-source/src/moldat.F90:731-789`
 | main-group spd: sp gets `tore/4 − yy`, d gets `−yy` | `moldat.F90:757-760` | match |
 | transition metal: `sum = tore − 9yy`; s ← `clamp(sum,0,2)`; `sum −= 2`; then 5 d ← `clamp(0.2·sum,0,2)`; `sum −= 10`; then 3 p ← `sum/3` | `moldat.F90:765-786` | match — identical order, identical clamps |
 
-**Conclusion:** the MOPAC starting point is reproduced exactly, which is what makes the
-bistable diatomics (BF, AsF, AlN) land in MOPAC's SCF basin.
+**Conclusion:** the MOPAC starting point is reproduced exactly.
 
 ---
 
@@ -109,125 +108,118 @@ see [pbc.md](pbc.md).
 
 ---
 
-## What the hundred-and-seventy-six-case oracle changed
+## The oracle
 
-`tools/oracle/baseline.py` carried **thirteen** cases through 0.2.3. It now carries **176**, covering
-**all 73 elements PM7 is parameterized for** — a contract, not a comment: `validate_coverage` reads
-`src/data/pm7_elements.csv`, so an element gains a parameter row and loses an oracle case only by
-failing the run. It also spans five multiplicities (to a quintet), charges −2 to +2, sixteen
-organometallics, and a geometry validator that refuses to run a case whose atoms overlap or float
-free — which caught three malformed structures in its own first draft.
+`tools/oracle/baseline.py` compares **174** structures with MOPAC. They cover all 71 elements PM7 is
+parameterized for (`validate_coverage` reads `src/data/pm7_elements.csv`, so an element cannot lose
+its case unnoticed), five multiplicities, charges −2 to +2 and sixteen organometallics.
 
-Expanding it found two missing corrections and fixed them (see the changelog). What it also did was
-**measure the transition-metal residual properly for the first time**, and the picture is more
-structured than the single row below used to suggest. Of **1086** comparisons, 29 breach, and they
-fall into two kinds that want different responses:
+Of **1085** comparisons, 1084 pass: `1e-4` kcal/mol on the heat of formation, `2e-3` eV on the
+frontier orbitals, `2e-3` D on the dipole, `1e-4` e on every Mulliken charge, `1e-5` on `⟨S²⟩`. The
+other one:
 
-| case | ΔHf gap | charges agree? | reading |
-|---|---|---|---|
-| `copper_chloride` | +5.18 | no (0.019 e) | MNDO/d value residual — **not** a basin, see below |
-| `silver_chloride` | +3.82 | no (0.012 e) | MNDO/d value residual — **not** a basin, see below |
-| `titanocene_dichloride` | −0.79 | no (0.004 e) | different SCF solution, **`pm7-rs`'s is lower** |
-| `iridium_dicarbonyl_dichloride` | −0.19 | no (0.002 e) | different SCF solution, **`pm7-rs`'s is lower** |
-| `titanium_tetrachloride` | −0.357 | yes | same state: the MNDO/d value residual |
-| `methylmagnesium_chloride` | +0.039 | yes | same state |
-| `cobalt_tetracarbonyl_anion` | +0.033 | yes | same state |
-| `perrhenate` | −0.025 | yes | same state |
-| `formic_acid_dimer` | +0.024 | yes | same state |
-| `lutetium_trifluoride` | −0.012 | yes | same state |
-| `silanol` | +0.00044 | yes | same state |
-
-**The Mulliken charges are what separate the two.** Matching charges mean both codes are on the same
-electronic state, so the gap is a value — an integral, or a term one side has and the other does not.
-That is the class the C–C triple-bond and Si–O–H corrections turned out to be, and it is the class
-worth chasing. Differing charges mean different basins, and then the only question is which is lower.
-
-`pm7-rs` is **lower** on titanocene dichloride and the iridium carbonyl, which is a variational
-method doing its job and not a defect.
-
-### CuCl and AgCl are not a basin problem, and finding that out took a stability analysis
-
-They looked like one — 5.2 and 3.8 kcal/mol above MOPAC with charges differing by 0.019 and
-0.012 e, which is the signature of a different SCF solution. Three measurements say otherwise:
-
-* **thirty-six** combinations of level shift (0–20 eV), spin reference and accelerator all converge
-  to the same 13.39233 (`examples/cucl_basin.rs`);
-* **forty-eight** perturbed starting densities do too, none finding anything lower
-  (`examples/cucl_search.rs`);
-* the **stability analysis** puts the lowest orbital-Hessian eigenvalue at **+6.05 eV**, so the
-  solution is a genuine local minimum rather than a saddle (`src/stability.rs`).
-
-A second basin that no perturbation, no level shift and no negative curvature can reach is not a
-second basin. Both codes also start from the *same* guess — `sad_density` is MOPAC's own diagonal
-guess, `moldat.F90:731-790` — and their frontier orbitals differ by only 0.055 and 0.126 eV, which
-is far too little for qualitatively different solutions.
-
-What is left is a small difference in the Hamiltonian itself, shifting the converged density a
-little and the energy by more. **MNDO/d is implemented** — `src/mndod.rs`, `mndod_tables.rs` and
-`mndod_twocenter.rs`, and every element with a `d` shell goes through it, which is why H₂S, SF₆,
-PF₃, SiF₄ and the whole halide series match to `1e-6` kcal/mol. So this is a *value* residual inside
-that kernel and not a missing one, which puts it in the same row as `TiF₄`/`TiCl₄`.
-
-**That placement is an inference, not a localization.** For titanium the row below records positive
-evidence — matching Mulliken charges at the same SCF solution, pointing at the two-centre `w` and
-one-centre `repd` values. For copper and silver the basin explanation has been ruled out and no
-alternative has been ruled *in*: the element-by-element `w`/`repd` comparison against MOPAC that the
-row calls for has still not been done, and until it is, "the same residual, larger for the late
-transition metals" is the most that should be claimed.
-
-**The stability analysis earned its place by ruling a hypothesis out.** It is in the crate as
-`Pm7Options::stability`, off by default because the check costs about a CPHF solve; `Check` reports
-the curvature and `Follow` re-converges from a rotated guess and keeps the lower of the two. Water,
-methane and benzene report `+7.6`, `+10.8` and positive curvature and are left untouched, which is
-the property that makes it safe to switch on.
-
-`titanium_tetrachloride`'s −0.357 lands exactly on the ≤ 0.36 kcal/mol bound the row below records
-for four-coordinate d-populated species, which is the first independent confirmation of that number
-since it was written. `titanocene_dichloride`'s 0.79 is **outside** it, so the bound as stated is
-too tight — but that case is a basin difference rather than a value one, so the two are not
-comparable and the row stands.
-
----
-
-## Known residual
-
-| item | size | isolated cause | status |
-|---|---|---|---|
-| Heat of formation for four-coordinate, highly d-populated transition-metal species (e.g. TiF₄) | ≤ 0.36 kcal/mol | Mulliken charges match MOPAC at the same SCF solution, so this is a value difference in the MNDO/d two-centre `w` / one-centre `repd` integrals, not an SCF-basin or scaling error | **residual** — element-by-element `w`/`repd` comparison against MOPAC pending |
-| Diatomic hydrides and fluorides of the **noble gases** and of **open-shell transition metals** | up to 90 kcal/mol, 22 of 125 pairs | different SCF solution, not a different integral: the sweep assigns multiplicity by electron parity alone (`2` if odd, else `1`), so Co(d⁷)H is asked for as a singlet and the two codes settle in different basins. `pm7-rs` finds the lower solution in some (XeH, CoF, NeH) and the higher in others (HeF, HeH) | **residual** — needs a multiplicity scan per pair before it means anything about the integrals |
-
-| Bare monatomic **anions**' orbital energies (`F⁻`, `Cl⁻`) | 5–9 eV on individual levels | an isolated atom has no two-centre terms, so its orbital energies come entirely from one-centre quantities that the *energy* combines differently from the way the eigenvalues do; the heat of formation is exact to MOPAC's 5 dp and every one of the 175 polyatomic cases agrees to better than `1e-3` eV | **specified behaviour** — a bare monatomic ion's reported eigenvalues are not claimed to match MOPAC's, and nothing with a bond is affected |
-| `CuCl`, `AgCl` heats of formation | 5.2 and 3.8 kcal/mol | **not** an SCF basin — ruled out by 36 solver settings, 48 perturbed starting densities and a `+6.05 eV` stability eigenvalue. MNDO/d is implemented and exact for the main-group `d` elements, so this is a value residual inside it rather than a missing kernel; which integral has not been established | **residual** — needs the same element-by-element `w`/`repd` comparison as the row above |
-
-The second row is **newly measured**, not newly caused: `pair_sweep.py` had never executed (see
-the changelog), so nothing in `pm7-rs` ≤ 0.2.0 was ever compared against MOPAC across the periodic
-table. The v0.2.1 fixes cannot have caused it — they touch the periodic Bloch block, the periodic
-dipole report and the DFPT field response, and a molecular diatomic reaches none of the three.
-
-The **molecular** oracle set (`spmols`, `dmols`, `scf_residual`, `hbond_check`, and `baseline.py`'s
-176 cases) is exact to MOPAC's printed precision throughout, with the exceptions tabulated above:
-1057 of 1086 comparisons pass at `1e-4` kcal/mol on the heat of formation, `2e-3` eV on the orbital
-energies, `2e-3` D on the dipole, `1e-4` e on every Mulliken charge and `1e-5` on `⟨S²⟩`.
-
----
-
-## `eps^inf` is systematically too small, and that is the model
-
-| system | `pm7-rs` | experiment |
+| case | difference | reading |
 |---|---|---|
-| diamond | 1.12 | 5.7 |
-| LiF | 1.01 | 1.92 |
+| `oxygen_dication_triplet`, ΔHf | −22.81 kcal/mol | another SCF solution, and the lower one: a minimum by the stability analysis |
 
-PM7's valence basis is minimal: one s and three p functions per heavy atom, no polarization
-functions. The electronic dielectric response is built entirely from transitions inside that
-space, and the `d`-like character that a real crystal polarizes into is not in it. So `eps^inf`
-comes out low by a factor of two to five, and no amount of k-point refinement changes that — the
-values above are converged to four figures by a `5x5x5` mesh.
+The same structures were compared in every method, together with copies displaced at random by
+0.03 Å: PM7, PM7-minus, PM7-HH, PM7-TS, and Sparkle/PM7 with a lanthanide in place. The heats, charges
+and orbital energies agree to the same thresholds in all of them, apart from the case above.
+MOPAC 23.2.5 cannot run the thorium fluoride, so that rests on the parameter tables and on internal
+checks alone. Its californium and nobelium entries are place-holders for capped bonds and not elements,
+and `pm7-rs` refuses both.
 
-**Born effective charges do not share the problem.** They are a charge-transfer quantity rather
-than a polarization one, and LiF's `Z* = +1.033` sits right on the measured ~1.04. That asymmetry
-is worth stating plainly: `Z*` from this code is quantitative, `eps^inf` is qualitative, and the
-LO–TO splitting built from both (convention C-7) inherits the weaker of the two.
+Gradients agree within `0.05` kcal/mol/Å, except where MOPAC's own analytic gradient departs from the
+finite difference of MOPAC's own energy (chains of hydrogen-bonded water, up to 3.7 kcal/mol/Å in
+PM7-HH). There `pm7-rs` agrees with both finite differences. A peptide bond differs by MOPAC's
+molecular-mechanics amide term, which MOPAC adds by default and `pm7-rs` never does: compare against
+MOPAC with the `NOMM` keyword.
+
+### Differences found and removed before 1.0.0
+
+Several of these were on record here as residuals, with explanations that turned out to be wrong.
+
+| what was wrong | effect |
+|---|---|
+| The two-centre two-electron integrals took their additive terms from the bounded search (`poij`) MOPAC uses for the core attraction only | Ti, Cu, Ag, Tc, Re, Ir, Lu: CuCl 5.18, CuCN 8.65, AgCl 3.82, TiF₄ 0.35 kcal/mol |
+| Noble gases took the wrong principal quantum numbers | XeF₄ 145, XeF₂ 88 kcal/mol |
+| PM7-minus omitted the C≡C and Si–O–H corrections, which MOPAC keeps | 12 kcal/mol per triple bond |
+| The dispersion coefficient of carbon counted bonds by another rule than MOPAC's | CH₃MgCl 0.04 kcal/mol |
+| Cobalt's dispersion was missing | Co(CO)₄⁻ 0.03 kcal/mol |
+
+---
+
+## Where the SCF solution is not MOPAC's
+
+An SCF iteration finds a stationary point, which can be a saddle. Since 1.0.0 the default SCF looks at
+the curvature for every molecule of up to 36 orbitals, every unrestricted solution and every frontier gap below 10 eV, and when the solution is a saddle **within
+its own spin treatment** it goes down from there. MOPAC does not look, so where MOPAC stops on such a
+saddle `pm7-rs` returns the lower solution:
+
+| system | MOPAC | `pm7-rs` | lowest curvature at MOPAC's solution |
+|---|---|---|---|
+| AsF, 1.74 Å | 51.595 | 50.752 | −0.086 eV |
+
+A solution can also be one minimum of several, and nothing in the curvature of one says that another is
+lower. **Neither program searches for the lowest, and `stability="check"` cannot tell either**: it calls every
+minimum stable. This is not limited to small gaps. Along the bond of 210 neutral main-group diatomics
+(H, Li to F, Na to Cl, Ga to Br; 7350 points), `pm7-rs` ends higher than MOPAC at 54 points and lower at 1736. Between
+two neighbouring points the solution can change and the energy jump, by up to tens of kcal/mol: `pm7-rs`
+does so for 44 of the pairs and MOPAC for 55. Si₂ jumps from 150 to 204 kcal/mol between 2.28 and 2.29 Å, and in
+MOPAC from 151 to 205 between 2.29 and 2.30 Å. On such a boundary the last digit of a coordinate can decide. In 440 random
+clusters of two to four atoms of any element `pm7-rs` ended higher than MOPAC in 37 and lower in 61, by up to 91 kcal/mol
+(GeKOHB⁺). In
+ordinary organic molecules it is rare, and most likely in radical ions: CH₃COCl⁺ ends 7.8 kcal/mol above
+MOPAC, and five of 2760 *g2* molecules with random charges, spins and displacements ended higher.
+
+What helps:
+
+- `optimize` begins the SCF of every step from the density of the last one, so it stays on one solution; at the
+  end it solves once more from the beginning and goes on from there if that is lower.
+- In Rust, `Pm7Options::initial_density` does the same for a scan or a trajectory of your own.
+- Compare several starting points: `reference="uhf"`, a structure moved by 0.01 Å, and in Rust another accelerator
+  (`Pm7Options::accelerator`) or a level shift (`Pm7Options::level_shift`). `stability="follow"` goes down from a saddle to one minimum near it, which need not be the one
+  that `reference="uhf"` finds.
+
+Transition-metal diatomics have more solutions still: of 498 in their singlet, doublet and triplet states,
+`pm7-rs` ends higher than MOPAC in 25 and lower in 198, and all of them converge.
+
+### Bending vibrations of a linear radical
+
+The unpaired electron of a linear Π radical sits in one of two equal orbitals, so the unrestricted solution is not
+symmetric about the axis, and the two bends that symmetry makes equal come out apart. That is the curvature of the
+solution found; MOPAC's `FORCE` prints one value near the root mean square of the two.
+
+| radical | `pm7-rs`, cm⁻¹ | MOPAC, cm⁻¹ |
+|---|---|---|
+| CO₂⁺ | 474.1, 494.0 | 484.19 |
+| NCO | 439.4, 486.4 | 463.55 |
+| HCCH⁺ | 650.5, 804.3 and 677.7, 850.3 | 731.49 and 768.93 |
+
+### Atomic masses
+
+The masses are the IUPAC values. MOPAC's table differs in the third or fourth digit for some elements (Ti, Ni,
+Ga, Ge, Se, Os; Tc 97 against 98.9). They enter the frequencies and, through the centre of mass, the origin of the
+dipole moment of an ion.
+
+---
+
+## `eps^inf` is too small, and that is the model
+
+| system | mesh | `pm7-rs` | experiment |
+|---|---|---|---|
+| diamond | 8×8×8 | 4.24 | 5.7 |
+| LiF | 8×8×8 | 1.32 | 1.92 |
+| NaCl | 8×8×8 | 1.32 | 2.3 |
+
+PM7's valence basis is minimal: one s and three p functions per main-group atom, and no polarization
+functions. The electronic response is built from transitions inside that space, and what a real crystal
+polarizes into beyond it is missing. Born effective charges are a transfer of charge rather than a
+polarization of atoms and do not share the problem: LiF's `Z* = +1.033` sits on the measured ~1.04.
+
+MOPAC computes neither for a crystal, so these rest on internal checks: the polarizability of a molecule in a
+large box, finite differences, the Berry phase, and the Lyddane–Sachs–Teller relation. Through 0.2.4 a
+missing unit factor made `eps^inf − 1` 27 times smaller than this.
 
 ---
 
@@ -289,7 +281,7 @@ threshold tight enough to be useful would fail on MOPAC's own noise.
 | one-centre two-electron Fock (`fock1` + `wstore`) | audited — match |
 | SCF initial guess (`moldat`) | audited — match |
 | point-charge feathering | audited — match (bit-wise test exists) |
-| MNDO/d two-centre `w` / one-centre `repd` numeric values | **open** (see residual) |
+| MNDO/d two-centre `w` / one-centre `repd` numeric values | covered numerically by the oracle suite in every method |
 | sp two-centre `rotate`/`reppd` | **open** at the line level; covered numerically by the MOPAC oracle suite |
 | dispersion / EH+ / PM7-HH corrections | **open** at the line level; covered numerically by the oracle suite |
 | solid-state image sums (`hcore` `id ≠ 0`, `solrot`, `trunk`) | audited for the v0.2.0 periodic port — see [pbc.md](pbc.md) |
@@ -297,7 +289,7 @@ threshold tight enough to be useful would fail on MOPAC's own noise.
 
 ### `⟨S²⟩` joined the oracle in 0.2.4
 
-Twenty of the 176 cases are open-shell — ten doublets, seven triplets, two quartets and a
+Twenty of the 174 cases are open-shell — ten doublets, seven triplets, two quartets and a
 quintet — and MOPAC prints `(S**2)` for every one. All twenty agree to **1e-6 or better**, the
 worst being the quintet C₂ at `6.013492` against `6.013491`. The threshold is `1e-5`, set by
 MOPAC's six-decimal print rather than by any expected difference.

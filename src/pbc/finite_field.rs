@@ -34,7 +34,7 @@
 //!
 //! ```text
 //! P_el = (f/Ω) Σ_α a_α φ_α,   φ_α = (1/2π)(1/N⊥) Σ_{k⊥} Im ln Π_j det S_j
-//! S_j  = C_j† Δ C_{j+1},      Δ = diag(e^{−i b·τ_μ}),   b = G_α/J,   C_J ≡ C_0
+//! S_j  = C_j† Δ C_{j+1},      Δ = e^{−i b·r},         b = G_α/J,   C_J ≡ C_0
 //! ```
 //!
 //! `f` is the occupancy (2, restricted). `C_J ≡ C_0` with no extra phase is the cell gauge; see
@@ -85,9 +85,14 @@
 
 use crate::basis::Basis;
 use crate::cmatrix::CMatrix;
+use crate::constants::{EV_TO_HARTREE, HARTREE_TO_EV};
 use crate::error::{Pm7Error, Result};
 use crate::math::Vec3;
 use crate::params::Pm7Parameters;
+use crate::pbc::berry::{
+    average_on_one_branch, determinant, overlap_block, refuse_split_strings, refuse_without_a_gap,
+    StepOperator,
+};
 use crate::pbc::kpoints::{KPoint, KPointSet};
 use crate::scf::Pm7Options;
 use crate::system::Molecule;
@@ -100,9 +105,13 @@ pub struct FiniteFieldResult {
     pub energy_ev: f64,
     /// `E − Ω 𝓔·P`, the electric enthalpy actually minimized, in eV.
     pub enthalpy_ev: f64,
-    /// The applied field, in the same units [`Pm7Options::field`] uses.
+    /// The applied field `𝓔` in atomic units (Hartree/(e·Bohr)), as it was passed in: the physical
+    /// field, the force per unit positive charge. This is **not** the convention of
+    /// [`Pm7Options::field`], which has MOPAC's `FIELD=` sign; `ExternalField::new` of `−𝓔` says the
+    /// same thing there.
     pub field: Vec3,
-    /// The Berry phase along each lattice direction, in units of `2π`.
+    /// The Berry phase along each lattice direction, in units of `2π`, summed over the bands: half of
+    /// [`BerryPolarization::phase`](crate::pbc::berry::BerryPolarization::phase), which counts electrons.
     pub phase: [f64; 3],
     /// Electronic polarization, `e/Bohr²`.
     pub electronic_polarization: Vec3,
@@ -118,11 +127,23 @@ pub struct FiniteFieldResult {
     pub resolved: [bool; 3],
 }
 
+impl FiniteFieldResult {
+    /// [`Self::energy_ev`] in Hartree.
+    pub fn energy_hartree(&self) -> f64 {
+        self.energy_ev * crate::constants::EV_TO_HARTREE
+    }
+
+    /// [`Self::enthalpy_ev`] in Hartree.
+    pub fn enthalpy_hartree(&self) -> f64 {
+        self.enthalpy_ev * crate::constants::EV_TO_HARTREE
+    }
+}
+
 /// Controls for the outer field loop.
 #[derive(Clone, Copy, Debug)]
 pub struct FiniteFieldOptions {
     /// Convergence threshold on the **field operator** itself, which is what the outer loop
-    /// solves for.
+    /// solves for, in Hartree.
     pub tol: f64,
     pub max_iterations: usize,
     /// Linear mixing of the field operator between outer iterations.
@@ -136,7 +157,8 @@ pub struct FiniteFieldOptions {
 impl Default for FiniteFieldOptions {
     fn default() -> Self {
         Self {
-            tol: 1.0e-9,
+            // 1e-9 eV.
+            tol: 1.0e-9 * EV_TO_HARTREE,
             max_iterations: 200,
             mixing: 0.5,
         }
@@ -210,78 +232,6 @@ fn invert(a: &[Vec<[f64; 2]>]) -> Result<Vec<Vec<[f64; 2]>>> {
     Ok(inv)
 }
 
-/// `S_mn = Σ_μ c*_{μm}(left) e^{−i b·τ_μ} c_{μn}(right)`, over the lowest `n_occ` bands.
-fn overlap(
-    left: &CMatrix,
-    right: &CMatrix,
-    phase: &[[f64; 2]],
-    n_occ: usize,
-) -> Vec<Vec<[f64; 2]>> {
-    let nao = phase.len();
-    let mut s = vec![vec![[0.0_f64; 2]; n_occ]; n_occ];
-    for m in 0..n_occ {
-        for n in 0..n_occ {
-            let mut acc = [0.0_f64; 2];
-            for mu in 0..nao {
-                let (lr, li) = left.get(mu, m);
-                let (rr, ri) = right.get(mu, n);
-                let p = phase[mu];
-                // conj(left) * p
-                let a = [lr * p[0] + li * p[1], lr * p[1] - li * p[0]];
-                acc[0] += a[0] * rr - a[1] * ri;
-                acc[1] += a[0] * ri + a[1] * rr;
-            }
-            s[m][n] = acc;
-        }
-    }
-    s
-}
-
-fn determinant(mut a: Vec<Vec<[f64; 2]>>) -> [f64; 2] {
-    let n = a.len();
-    let mul = |x: [f64; 2], y: [f64; 2]| [x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0]];
-    let div = |x: [f64; 2], y: [f64; 2]| {
-        let d = y[0] * y[0] + y[1] * y[1];
-        [
-            (x[0] * y[0] + x[1] * y[1]) / d,
-            (x[1] * y[0] - x[0] * y[1]) / d,
-        ]
-    };
-    let mut det = [1.0, 0.0];
-    for col in 0..n {
-        let mut pivot = col;
-        let mut best = (a[col][col][0].powi(2) + a[col][col][1].powi(2)).sqrt();
-        for row in (col + 1)..n {
-            let size = (a[row][col][0].powi(2) + a[row][col][1].powi(2)).sqrt();
-            if size > best {
-                best = size;
-                pivot = row;
-            }
-        }
-        if best == 0.0 {
-            return [0.0, 0.0];
-        }
-        if pivot != col {
-            a.swap(pivot, col);
-            det = [-det[0], -det[1]];
-        }
-        det = mul(det, a[col][col]);
-        let diagonal = a[col][col];
-        for row in (col + 1)..n {
-            let factor = div(a[row][col], diagonal);
-            if factor == [0.0, 0.0] {
-                continue;
-            }
-            for k in col..n {
-                let value = mul(a[col][k], factor);
-                a[row][k][0] -= value[0];
-                a[row][k][1] -= value[1];
-            }
-        }
-    }
-    det
-}
-
 /// The k-point index of grid position `i` in the unfolded mesh this module builds.
 fn index_of(divisions: [usize; 3], i: [usize; 3]) -> usize {
     (i[0] * divisions[1] + i[1]) * divisions[2] + i[2]
@@ -325,6 +275,10 @@ fn grid(divisions: [usize; 3], cell: &crate::cell::Cell) -> KPointSet {
 
 /// Converge a cell in a finite field applied **along** a periodic direction.
 ///
+/// `field` is the physical electric field `𝓔` in **atomic units**, Hartree/(e·Bohr), in the enthalpy
+/// `E − Ω 𝓔·P`: a positive component pushes positive charge along the axis. [`Pm7Options::field`] has
+/// the opposite sign, because it follows MOPAC's `FIELD=`.
+///
 /// `divisions` is the k mesh, and doubles as the string length: the phase along axis `α` is
 /// discretized over `divisions[α]` points, so that is the convergence parameter for the
 /// polarization as well as for the Brillouin-zone integral.
@@ -336,6 +290,9 @@ pub fn run_finite_field(
     field: Vec3,
     ff: &FiniteFieldOptions,
 ) -> Result<FiniteFieldResult> {
+    let applied = field;
+    // eV per e·Bohr, the unit of the Hamiltonian it enters.
+    let field = field * HARTREE_TO_EV;
     let cell = molecule.cell.ok_or_else(|| {
         Pm7Error::InvalidInput("a finite-field calculation needs a periodic cell".into())
     })?;
@@ -354,6 +311,9 @@ pub fn run_finite_field(
              orthogonal to every lattice vector, this one for a field along a periodic one."
                 .into(),
         ));
+    }
+    if ![field.x, field.y, field.z].iter().all(|f| f.is_finite()) {
+        return Err(Pm7Error::InvalidInput("the field must be finite".into()));
     }
     if divisions.contains(&0) {
         return Err(Pm7Error::InvalidInput(
@@ -390,9 +350,10 @@ pub fn run_finite_field(
     for axis in &active {
         if divisions[*axis] < 3 {
             return Err(Pm7Error::InvalidInput(format!(
-                "the field has a component along lattice vector {axis}, whose string has {} k \
+                "the field has a component along lattice vector {}, whose string has {} k \
                  points. A discretized Berry phase is a product of nearest-neighbour overlaps and \
                  two points cannot resolve a winding; use at least 3.",
+                cell.given_axis(*axis),
                 divisions[*axis]
             )));
         }
@@ -401,10 +362,27 @@ pub fn run_finite_field(
 
     let basis = Basis::build(molecule, params)?;
     let nao = basis.nao;
-    let kpoints = grid(divisions, &cell);
-    let pbc = options
+    // `divisions` **is** the mesh here. The exchange lattice sum in the core Hamiltonian and the
+    // Brillouin-zone integral have to be the same one, so whatever mesh the options carry gives way.
+    let mut pbc = options
         .pbc_for(molecule)
         .ok_or_else(|| Pm7Error::InvalidInput("a finite field needs periodic options".into()))?;
+    pbc.kmesh = crate::pbc::KMesh::grid(divisions[0], divisions[1], divisions[2]);
+    let mut options = options.clone();
+    options.pbc = Some(pbc.clone());
+    let options = &options;
+    // This runs an SCF of its own, so what `run_pm7` refuses has to be refused here.
+    crate::scf::validate_input(molecule, options)?;
+    pbc.validate()?;
+    crate::memory::guard_periodic(
+        nao,
+        molecule.atoms.len(),
+        basis.aos.iter().any(|ao| ao.orb > 3),
+        &cell,
+        &pbc,
+        options.max_memory_mb,
+    )?;
+    let kpoints = grid(divisions, &cell);
     let core = crate::hamiltonian::build_core_periodic_field(
         molecule,
         &basis,
@@ -414,22 +392,8 @@ pub fn run_finite_field(
         None,
     )?;
 
-    // Orbital positions: the NDDO placement the dipole operator and the Berry phase both use.
-    let mut tau = vec![Vec3::zero(); nao];
-    for (a, atom) in molecule.atoms.iter().enumerate() {
-        let start = basis.atom_offset[a];
-        for slot in tau[start..start + basis.atom_norb[a]].iter_mut() {
-            *slot = atom.position;
-        }
-    }
-
-    let n_elec: f64 = molecule
-        .atoms
-        .iter()
-        .map(|atom| params.element(atom.z).map(|e| e.core_charge).unwrap_or(0.0))
-        .sum::<f64>()
-        - options.charge;
-    let n_occ = (n_elec / 2.0).round() as usize;
+    let (n_occ, n_beta) = crate::scf::electron_counts(molecule, params, options, nao)?;
+    debug_assert_eq!(n_occ, n_beta, "a singlet, checked above");
     if n_occ == 0 || n_occ >= nao {
         return Err(Pm7Error::InvalidInput(format!(
             "the occupied manifold has {n_occ} bands against {nao} orbitals; a Berry phase needs a \
@@ -448,23 +412,40 @@ pub fn run_finite_field(
     // between "needs more iterations" and "is not converging".
     let mut largest_change = f64::INFINITY;
     let mut energy_ev = 0.0_f64;
+    let mut last: Option<crate::scf_pbc::KScfState> = None;
 
     for iteration in 0..ff.max_iterations {
         iterations = iteration + 1;
-        let state = crate::scf_pbc::run_kpoint_scf_with_terms(
-            molecule,
-            &basis,
-            params,
-            &core,
-            &kpoints,
-            n_occ,
-            n_occ,
-            options,
-            Some(&k_terms),
-        )?;
-        // Electronic plus core-core, the same two pieces `run_pm7` adds for a periodic cell.
+        // The crystal without the field is the one that `run_pm7` finds, and the field is then
+        // followed from there, so that the two are states of the same solution.
+        let state = match &last {
+            None => crate::scf_pbc::run_kpoint_scf(
+                molecule, &basis, params, &core, &kpoints, n_occ, n_occ, options,
+            )?,
+            Some(from) => crate::scf_pbc::follow_kpoint_scf(
+                molecule, &basis, params, &core, &kpoints, n_occ, options, &k_terms, from,
+            )?,
+        };
+        if !state.converged {
+            return Err(Pm7Error::ScfNotConverged {
+                iterations: state.iterations,
+                error: state.density_error,
+            });
+        }
+        // The pieces `run_pm7` adds for a periodic cell.
+        let onsite = state
+            .density
+            .get([0, 0, 0])
+            .expect("the density has a zero translation");
+        let lattice_ev = core
+            .ewald
+            .as_ref()
+            .map(|ew| crate::scf::lattice_energy(ew, &ew.charges(&basis, onsite)).half_z_v)
+            .unwrap_or(0.0);
         energy_ev = state.electronic_ev
-            + crate::repulsion::core_core_energy_periodic(molecule, params, &pbc)?;
+            + lattice_ev
+            + crate::repulsion::core_core_energy_periodic(molecule, params, &pbc)?
+            + crate::scf::correction_energy(molecule, options) * crate::constants::KCAL_TO_EV;
 
         // The coefficients from the same Hamiltonian the SCF diagonalized: its own Fock rebuilt at
         // the converged density, plus the field term that was held fixed through it.
@@ -478,6 +459,7 @@ pub fn run_finite_field(
             &half,
         )?;
         let mut coefficients: Vec<CMatrix> = Vec::with_capacity(kpoints.points.len());
+        let mut bands = Vec::with_capacity(kpoints.points.len());
         for (index, k) in kpoints.points.iter().enumerate() {
             let mut hk = fock.at_k(k);
             for i in 0..nao {
@@ -487,33 +469,29 @@ pub fn run_finite_field(
                     hk.set(i, j, ar + br, ai + bi);
                 }
             }
-            let (_, vectors) = hk.hermitian_eigen()?;
+            let (energies, vectors) = hk.hermitian_eigen()?;
+            bands.push(energies);
             coefficients.push(vectors);
         }
+        refuse_without_a_gap(&bands, n_occ)?;
 
         let mut next: Vec<CMatrix> = (0..kpoints.points.len())
             .map(|_| CMatrix::zeros(nao))
             .collect();
         let mut new_phase = [0.0_f64; 3];
+        let mut apart = [0.0_f64; 3];
 
         // Every axis the mesh resolves, not only the ones the field couples to. `lambda` is zero
         // on the axes the field misses, so those contribute no operator.
         for axis in (0..3).filter(|axis| resolved[*axis]) {
             let j_count = divisions[axis];
-            let step = reciprocal[axis] / j_count as f64;
-            let delta: Vec<[f64; 2]> = tau
-                .iter()
-                .map(|position| {
-                    let angle = -step.dot(*position);
-                    [angle.cos(), angle.sin()]
-                })
-                .collect();
+            let step =
+                StepOperator::new(molecule, &basis, params, reciprocal[axis] / j_count as f64)?;
             let lambda =
                 field.dot(cell.vectors()[axis]) * j_count as f64 / (4.0 * std::f64::consts::PI);
 
             let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
-            let mut axis_phase = 0.0_f64;
-            let mut strings = 0usize;
+            let mut phases = Vec::with_capacity(divisions[t1] * divisions[t2]);
 
             for a1 in 0..divisions[t1] {
                 for a2 in 0..divisions[t2] {
@@ -530,8 +508,11 @@ pub fn run_finite_field(
                     let mut running = [1.0_f64, 0.0];
                     for j in 0..j_count {
                         let right = line[(j + 1) % j_count];
-                        let s =
-                            overlap(&coefficients[line[j]], &coefficients[right], &delta, n_occ);
+                        let s = overlap_block(
+                            &coefficients[line[j]],
+                            &step.apply(&coefficients[right], false),
+                            n_occ,
+                        );
                         let d = determinant(s.clone());
                         let size = (d[0] * d[0] + d[1] * d[1]).sqrt();
                         if size == 0.0 {
@@ -548,8 +529,7 @@ pub fn run_finite_field(
                         running = [product[0] / n, product[1] / n];
                         s_inv.push(invert(&s)?);
                     }
-                    axis_phase += running[1].atan2(running[0]) / std::f64::consts::TAU;
-                    strings += 1;
+                    phases.push(running[1].atan2(running[0]) / std::f64::consts::TAU);
 
                     for j in 0..j_count {
                         let here = line[j];
@@ -559,33 +539,26 @@ pub fn run_finite_field(
                         let s_back = &s_inv[(j + j_count - 1) % j_count];
 
                         // W₊ = Δ C_{j+1} S_j⁻¹ ; W₋ = Δ† C_{j−1} (S_{j−1}⁻¹)†
+                        let ahead = step.apply(&coefficients[ahead], false);
+                        let behind = step.apply(&coefficients[behind], true);
                         let mut w = vec![vec![[0.0_f64; 2]; n_occ]; nao];
                         for mu in 0..nao {
                             for m in 0..n_occ {
                                 let mut plus = [0.0_f64; 2];
                                 let mut minus = [0.0_f64; 2];
                                 for n in 0..n_occ {
-                                    let (cr, ci) = coefficients[ahead].get(mu, n);
+                                    let (cr, ci) = ahead.get(mu, n);
                                     let s = s_here[n][m];
                                     plus[0] += cr * s[0] - ci * s[1];
                                     plus[1] += cr * s[1] + ci * s[0];
-                                    let (br, bi) = coefficients[behind].get(mu, n);
+                                    let (br, bi) = behind.get(mu, n);
                                     // `(S⁻¹)†` is the conjugate transpose: index [m][n]
                                     // conjugated rather than [n][m].
                                     let t = s_back[m][n];
                                     minus[0] += br * t[0] + bi * t[1];
                                     minus[1] += bi * t[0] - br * t[1];
                                 }
-                                let d = delta[mu];
-                                let dp = [
-                                    d[0] * plus[0] - d[1] * plus[1],
-                                    d[0] * plus[1] + d[1] * plus[0],
-                                ];
-                                let dm = [
-                                    d[0] * minus[0] + d[1] * minus[1],
-                                    d[0] * minus[1] - d[1] * minus[0],
-                                ];
-                                w[mu][m] = [dp[0] - dm[0], dp[1] - dm[1]];
+                                w[mu][m] = [plus[0] - minus[0], plus[1] - minus[1]];
                             }
                         }
 
@@ -612,8 +585,10 @@ pub fn run_finite_field(
                     }
                 }
             }
-            new_phase[axis] = axis_phase / strings as f64;
+            (new_phase[axis], apart[axis]) = average_on_one_branch(&mut phases, divisions[t2]);
         }
+
+        last = Some(state);
 
         // Convergence on the operator itself, which is what the outer loop is solving for.
         let mut largest = 0.0_f64;
@@ -628,8 +603,14 @@ pub fn run_finite_field(
         }
         phase = new_phase;
         largest_change = largest;
-        if largest < ff.tol {
-            converged = true;
+        converged = largest < ff.tol * HARTREE_TO_EV;
+        // Of the crystal without the field, and of the answer. What lies between is on its way.
+        if converged || iterations == 1 {
+            for (axis, &apart) in apart.iter().enumerate() {
+                refuse_split_strings(axis, apart)?;
+            }
+        }
+        if converged {
             break;
         }
         for (target, fresh) in k_terms.iter_mut().zip(&next) {
@@ -670,7 +651,7 @@ pub fn run_finite_field(
     Ok(FiniteFieldResult {
         energy_ev,
         enthalpy_ev: energy_ev - volume * field.dot(polarization),
-        field,
+        field: applied,
         phase,
         electronic_polarization: electronic,
         ionic_polarization: ionic,
@@ -679,4 +660,21 @@ pub fn run_finite_field(
         converged,
         resolved,
     })
+}
+
+/// Checked by `cargo kani`, for up to 32 divisions along every axis.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn two_points_of_a_mesh_have_two_indices_inside_it() {
+        let n: [usize; 3] = kani::any();
+        kani::assume(n.iter().all(|&k| 1 <= k && k <= 32));
+        let (i, j): ([usize; 3], [usize; 3]) = (kani::any(), kani::any());
+        kani::assume((0..3).all(|k| i[k] < n[k] && j[k] < n[k]));
+        assert!(index_of(n, i) < n[0] * n[1] * n[2]);
+        assert!(index_of(n, i) != index_of(n, j) || i == j);
+    }
 }

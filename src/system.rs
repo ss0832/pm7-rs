@@ -133,7 +133,9 @@ impl Molecule {
     ///
     /// The comment line is parsed for the **extended XYZ** `Lattice="..."` key, so a periodic
     /// structure written by ASE (`atoms.write("x.xyz")`) round-trips without a separate format.
-    /// A plain XYZ file has no such key and yields `cell: None`, exactly as before.
+    /// A plain XYZ file has no such key and yields `cell: None`, exactly as before. Where the file
+    /// says which columns hold what (`Properties=species:S:1:charge:R:1:pos:R:3`), the element and the
+    /// coordinates are read from those.
     ///
     /// `Lattice` holds 9 numbers in Ångström, row-major: `a_x a_y a_z b_x b_y b_z c_x c_y c_z`.
     /// A companion `pbc="T T F"` key selects which of those rows are actually periodic; without
@@ -162,25 +164,29 @@ impl Molecule {
         })?;
         let comment = lines.next().unwrap_or_default();
         let (cell, rotation) = parse_extxyz_cell(comment)?;
-        let mut atoms = Vec::with_capacity(natoms);
+        let (species, position) = parse_extxyz_columns(comment)?;
+        // Not `with_capacity(natoms)`: the count is whatever the file says it is.
+        let mut atoms = Vec::new();
         for idx in 0..natoms {
             let line_no = idx + 3;
             let line = lines
                 .next()
                 .ok_or_else(|| Pm7Error::InvalidInput(format!("XYZ ended before atom {idx}")))?;
             let parts = line.split_whitespace().collect::<Vec<_>>();
-            if parts.len() < 4 {
+            let needed = (species + 1).max(position + 3);
+            if parts.len() < needed {
                 return Err(Pm7Error::InvalidInput(format!(
-                    "XYZ line {line_no} has fewer than 4 fields"
+                    "XYZ line {line_no} has fewer than {needed} fields"
                 )));
             }
-            let z = symbol_to_z(parts[0]).ok_or_else(|| {
-                Pm7Error::InvalidInput(format!("unknown element on line {line_no}: {}", parts[0]))
+            let name = parts[species];
+            let z = symbol_to_z(name).ok_or_else(|| {
+                Pm7Error::InvalidInput(format!("unknown element on line {line_no}: {name}"))
             })?;
             let position = Vec3::new(
-                parse_f64(parts[1], line_no)?,
-                parse_f64(parts[2], line_no)?,
-                parse_f64(parts[3], line_no)?,
+                parse_f64(parts[position], line_no)?,
+                parse_f64(parts[position + 1], line_no)?,
+                parse_f64(parts[position + 2], line_no)?,
             ) * ANGSTROM_TO_BOHR;
             atoms.push(Atom { z, position });
         }
@@ -200,20 +206,20 @@ impl Molecule {
         let a0 = crate::constants::BOHR_TO_ANGSTROM;
         let mut comment = title.replace(['"', '\n'], " ");
         if let Some(cell) = self.cell {
-            // Extended XYZ always writes a full 3×3 lattice; the open directions are written as
-            // the unit normals from the completion basis and marked non-periodic via `pbc`.
-            let b = cell.completed_vectors();
-            let n: Vec<String> = b
-                .iter()
-                .flat_map(|v| [v.x * a0, v.y * a0, v.z * a0])
-                .map(|x| format!("{x:.12}"))
-                .collect();
-            let flags = cell.periodicity().flags();
-            let pbc = flags
-                .iter()
-                .map(|p| if *p { "T" } else { "F" })
-                .collect::<Vec<_>>()
-                .join(" ");
+            // Extended XYZ always writes a full 3×3 lattice, here in the axis order the structure
+            // came in. A row nobody gave is filled with the unit normal of the completion basis,
+            // because some readers refuse a singular lattice; `pbc` marks it as open.
+            let mut rows = cell.given_rows_angstrom();
+            let flags = cell.given_flags();
+            let normals = cell.completed_vectors();
+            let open = rows.iter_mut().zip(flags).filter(|(_, periodic)| !periodic);
+            for ((row, _), normal) in open.zip(&normals[cell.dim()..]) {
+                if row.iter().all(|x| *x == 0.0) {
+                    *row = [normal.x * a0, normal.y * a0, normal.z * a0];
+                }
+            }
+            let n: Vec<String> = rows.iter().flatten().map(|x| format!("{x:.12}")).collect();
+            let pbc = flags.map(|p| if p { "T" } else { "F" }).join(" ");
             comment = format!(
                 "Lattice=\"{}\" Properties=species:S:1:pos:R:3 pbc=\"{pbc}\" {comment}",
                 n.join(" ")
@@ -233,10 +239,13 @@ impl Molecule {
     }
 }
 
-/// Extract `Lattice="..."` (and optional `pbc="..."`) from an extended-XYZ comment line.
-fn parse_extxyz_cell(comment: &str) -> Result<(Option<Cell>, AxisRotation)> {
+/// The three rows of `Lattice="..."` in an extended-XYZ comment line, in Ångström.
+///
+/// Numbers only: a direction without a period may have a row of zeros.
+#[doc(hidden)]
+pub fn extxyz_lattice(comment: &str) -> Result<Option<[[f64; 3]; 3]>> {
     let Some(lattice) = quoted_value(comment, "Lattice") else {
-        return Ok((None, AxisRotation::IDENTITY));
+        return Ok(None);
     };
     let nums: Vec<f64> = lattice
         .split_whitespace()
@@ -251,17 +260,30 @@ fn parse_extxyz_cell(comment: &str) -> Result<(Option<Cell>, AxisRotation)> {
             nums.len()
         )));
     }
-    let rows = [
+    Ok(Some([
         [nums[0], nums[1], nums[2]],
         [nums[3], nums[4], nums[5]],
         [nums[6], nums[7], nums[8]],
-    ];
+    ]))
+}
+
+/// Extract `Lattice="..."` (and optional `pbc="..."`) from an extended-XYZ comment line.
+fn parse_extxyz_cell(comment: &str) -> Result<(Option<Cell>, AxisRotation)> {
+    let Some(rows) = extxyz_lattice(comment)? else {
+        return Ok((None, AxisRotation::IDENTITY));
+    };
     let pbc = match quoted_value(comment, "pbc") {
         Some(p) => {
             let flags: Vec<bool> = p
                 .split_whitespace()
-                .map(|t| matches!(t, "T" | "t" | "True" | "true" | "1"))
-                .collect();
+                .map(|t| match t {
+                    "T" | "t" | "True" | "true" | "1" => Ok(true),
+                    "F" | "f" | "False" | "false" | "0" => Ok(false),
+                    other => Err(Pm7Error::InvalidInput(format!(
+                        "extended-XYZ pbc flags are T or F, got `{other}`"
+                    ))),
+                })
+                .collect::<Result<_>>()?;
             if flags.len() != 3 {
                 return Err(Pm7Error::InvalidInput(format!(
                     "extended-XYZ pbc needs 3 flags, got {}",
@@ -275,6 +297,40 @@ fn parse_extxyz_cell(comment: &str) -> Result<(Option<Cell>, AxisRotation)> {
     // `pbc="T F T"` used to be an error here. It is an ordinary thing for ASE to write -- a slab
     // built along y, say -- so it is now reordered rather than refused.
     Cell::from_angstrom_rows_pbc(&rows, pbc)
+}
+
+/// The columns the element and the first coordinate stand in, from the extended-XYZ
+/// `Properties=name:type:count:...` key. Without the key they are the first two of a plain file.
+fn parse_extxyz_columns(comment: &str) -> Result<(usize, usize)> {
+    let Some(text) = quoted_value(comment, "Properties") else {
+        return Ok((0, 1));
+    };
+    let fields: Vec<&str> = text.split(':').collect();
+    let mut column = 0;
+    let (mut species, mut position) = (None, None);
+    for entry in fields.chunks(3) {
+        let count = match entry {
+            [_, _, count] => count.parse::<usize>().ok(),
+            _ => None,
+        };
+        let count = count.ok_or_else(|| {
+            Pm7Error::InvalidInput(format!(
+                "extended-XYZ Properties is a list of name:type:count, got `{text}`"
+            ))
+        })?;
+        match (entry[0], count) {
+            ("species", 1) => species = Some(column),
+            ("Z", 1) => species = species.or(Some(column)),
+            ("pos", 3) => position = Some(column),
+            _ => {}
+        }
+        column += count;
+    }
+    species.zip(position).ok_or_else(|| {
+        Pm7Error::InvalidInput(format!(
+            "extended-XYZ Properties needs `species:S:1` (or `Z:I:1`) and `pos:R:3`, got `{text}`"
+        ))
+    })
 }
 
 /// Value of `key="..."` (or a bare `key=value`) in an extended-XYZ comment line.

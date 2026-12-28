@@ -103,6 +103,34 @@ pub fn diatom_overlap_dual2(
     Ok(if swap { transpose4(di) } else { di })
 }
 
+/// [`diatom_overlap`] over any scalar type, seeded on the displacement `R_j - R_i`.
+pub(crate) fn diatom_overlap_g<S: Scalar>(
+    ei: &Pm7Element,
+    ej: &Pm7Element,
+    dvec: [S; 3],
+) -> Result<[[S; 4]; 4]> {
+    let swap = ei.n < ej.n;
+    let (ea, eb) = if swap { (ej, ei) } else { (ei, ej) };
+    let r = (dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2]).sqrt();
+    if r.val() < 1.0e-8 {
+        let mut m = [[S::cst(0.0); 4]; 4];
+        for (k, row) in m.iter_mut().enumerate() {
+            row[k] = S::cst(1.0);
+        }
+        return Ok(m);
+    }
+    let locals = overlap_locals::<S>(ea, eb, r)?;
+    let inv_r = r.recip();
+    let sgn = if swap { -1.0 } else { 1.0 };
+    let dir = [
+        dvec[0] * inv_r * sgn,
+        dvec[1] * inv_r * sgn,
+        dvec[2] * inv_r * sgn,
+    ];
+    let di = build_di_g::<S>(locals, dir);
+    Ok(if swap { transpose4(di) } else { di })
+}
+
 fn transpose4<T: Copy>(m: [[T; 4]; 4]) -> [[T; 4]; 4] {
     let mut out = m;
     for a in 0..4 {
@@ -134,14 +162,15 @@ fn overlap_locals<S: Scalar>(ea: &Pm7Element, eb: &Pm7Element, r: S) -> Result<[
     let zb = [eb.zeta_s, eb.zeta_p];
 
     // A/B auxiliary integrals for each (zeta_a-shell, zeta_b-shell) pair.
-    let a111 = aintgs(r * (0.5 * (za[0] + zb[0])));
-    let b111 = bintgs(r * (0.5 * (za[0] - zb[0])));
-    let a211 = aintgs(r * (0.5 * (za[1] + zb[0])));
-    let b211 = bintgs(r * (0.5 * (za[1] - zb[0])));
-    let a121 = aintgs(r * (0.5 * (za[0] + zb[1])));
-    let b121 = bintgs(r * (0.5 * (za[0] - zb[1])));
-    let a22 = aintgs(r * (0.5 * (za[1] + zb[1])));
-    let b22 = bintgs(r * (0.5 * (za[1] - zb[1])));
+    let auxiliary = |zeta_a: f64, zeta_b: f64| {
+        let (p, b) = (r * (0.5 * (zeta_a + zeta_b)), r * (0.5 * (zeta_a - zeta_b)));
+        let shared = shared_exponent(p, b);
+        (aintgs(p, shared), bintgs(b, shared))
+    };
+    let (a111, b111) = auxiliary(za[0], zb[0]);
+    let (a211, b211) = auxiliary(za[1], zb[0]);
+    let (a121, b121) = auxiliary(za[0], zb[1]);
+    let (a22, b22) = auxiliary(za[1], zb[1]);
 
     // `s111` is set by every (reachable) arm; the others default to 0 for arms that only
     // populate the sigma channels.
@@ -398,30 +427,47 @@ mod tests {
     }
 }
 
-/// A auxiliary integrals `A_k(x) = ∫₁^∞ t^k e^{-xt} dt`, returned as `[A_0 … A_12]`.
+/// The exponent moved from the B integrals of an overlap to its A integrals: `|b|` far apart, and
+/// nothing where neither can leave the floating-point range.
+///
+/// An overlap is a sum of products `A_i(p) · B_j(b)`. `A` decays as `e^{-p}` and `B` grows as
+/// `e^{|b|}`; past `p ≈ 745` the first is zero and the second may be infinite, while their product
+/// is an ordinary small number. `A · e^{|b|}` and `B · e^{-|b|}` have the same product and no such
+/// limit.
+pub(crate) fn shared_exponent<S: Scalar>(p: S, b: S) -> S {
+    if p.val() < 300.0 {
+        S::cst(0.0)
+    } else if b.val() < 0.0 {
+        -b
+    } else {
+        b
+    }
+}
+
+/// A auxiliary integrals `A_k(x) = ∫₁^∞ t^k e^{-xt} dt`, times `e^{shared}`, as `[A_0 … A_12]`.
 /// Generic over the scalar type so the radial (`x ∝ r`) dependence differentiates exactly.
-fn aintgs<S: Scalar>(x: S) -> [S; 13] {
+fn aintgs<S: Scalar>(x: S, shared: S) -> [S; 13] {
     let mut a = [S::cst(0.0); 13];
     if x.val().abs() < 1.0e-12 {
         return a; // vanishing exponent (e.g. zeta_p of H); those channels are unused
     }
     let inv = x.recip();
-    a[0] = (-x).exp() * inv;
+    a[0] = (shared - x).exp() * inv;
     for i in 1..13 {
         a[i] = a[0] + a[i - 1] * inv * (i as f64);
     }
     a
 }
 
-/// B auxiliary integrals `B_k(x) = ∫₋₁^¹ t^k e^{-xt} dt`, returned as `[B_0 … B_12]`.
+/// B auxiliary integrals `B_k(x) = ∫₋₁^¹ t^k e^{-xt} dt`, times `e^{-shared}`, as `[B_0 … B_12]`.
 /// Generic over the scalar type so the radial (`x ∝ r`) dependence differentiates exactly.
-fn bintgs<S: Scalar>(x: S) -> [S; 13] {
+fn bintgs<S: Scalar>(x: S, shared: S) -> [S; 13] {
     let mut b = [S::cst(0.0); 13];
     let absx = x.val().abs();
     if absx > 0.5 {
         let inv = x.recip();
-        let tx = x.exp() * inv;
-        let tmx = (-x).exp() * inv * (-1.0);
+        let tx = (x - shared).exp() * inv;
+        let tmx = (-x - shared).exp() * inv * (-1.0);
         b[0] = tx + tmx;
         for i in 1..13 {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
@@ -456,6 +502,12 @@ fn bintgs<S: Scalar>(x: S) -> [S; 13] {
             } else {
                 0.0
             });
+        }
+    }
+    if absx <= 0.5 && shared.val() != 0.0 {
+        let scale = (-shared).exp();
+        for bi in &mut b {
+            *bi = *bi * scale;
         }
     }
     b

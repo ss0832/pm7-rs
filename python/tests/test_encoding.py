@@ -96,7 +96,7 @@ def test_importing_the_package_needs_no_utf8_locale():
             "import pm7_rs, pm7_rs.native, pm7_rs.__main__;"
             "from pm7_rs import native;"
             "print(native.single_point([8,1,1],"
-            "[[0,0,0],[0.96,0,0],[-0.24,0.93,0]])['heat_of_formation_kcal'])",
+            "native.np.array([[0,0,0],[0.96,0,0],[-0.24,0.93,0]])*pm7_rs.constants.ANGSTROM_TO_BOHR)['heat_of_formation_kcal'])",
         ],
         capture_output=True,
         env=legacy_environment(),

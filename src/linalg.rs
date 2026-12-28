@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Dense linear algebra: a row-major `Matrix` wrapper plus the solvers the SCF needs.
+//! Dense real matrices, and the products, eigenvectors and linear solves the SCF asks of them.
 //!
-//! Parallels `gfn1-rs`'s `linalg.rs`. The heavy O(n³) work — the symmetric eigendecomposition
-//! and the LU solve — is delegated to **faer** (pure Rust; no LAPACK/BLAS). Only a tiny
-//! pivot-guarded Gaussian elimination for the DIIS coefficient system lives in `scf.rs`,
-//! where faer's non-erroring behaviour on the near-singular DIIS matrix is undesirable.
+//! The `O(n³)` work is [faer](https://docs.rs/faer)'s, which is pure Rust: no LAPACK or BLAS is
+//! linked. What is here is the container the rest of the crate indexes, and the guarantees it relies
+//! on — products that do not depend on the number of threads, eigenvalues in ascending order, and an
+//! error where a linear system has no usable solution.
 
 use crate::error::{Pm7Error, Result};
+use faer::linalg::solvers::Solve;
+use rayon::prelude::*;
+use std::ops::{Index, IndexMut};
 
-/// Row-major dense matrix.
+/// A dense matrix whose rows lie one after another in memory.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Matrix {
     pub rows: usize,
@@ -17,360 +20,369 @@ pub struct Matrix {
     data: Vec<f64>,
 }
 
+/// Multiplications in a product below which handing its rows to threads costs more than it saves.
+const PARALLEL_WORK: usize = 32_768;
+
 impl Matrix {
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Self {
-            rows,
-            cols,
-            data: vec![0.0; rows * cols],
-        }
+        Self::from_row_major(rows, cols, vec![0.0; rows * cols])
     }
 
     pub fn identity(n: usize) -> Self {
-        let mut m = Self::zeros(n, n);
-        for i in 0..n {
-            m[(i, i)] = 1.0;
+        let mut out = Self::zeros(n, n);
+        // The diagonal is every `n + 1`th element.
+        for one in out.data.iter_mut().step_by(n + 1) {
+            *one = 1.0;
         }
-        m
+        out
     }
 
+    /// Take over `data`, which holds the elements row by row.
     pub fn from_row_major(rows: usize, cols: usize, data: Vec<f64>) -> Self {
-        assert_eq!(rows * cols, data.len(), "matrix data length mismatch");
+        assert!(
+            data.len() == rows * cols,
+            "{} elements do not make a {rows}x{cols} matrix",
+            data.len()
+        );
         Self { rows, cols, data }
     }
 
+    /// The elements, row by row.
     #[inline]
     pub fn as_slice(&self) -> &[f64] {
         &self.data
     }
+
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [f64] {
         &mut self.data
     }
 
+    fn row(&self, i: usize) -> &[f64] {
+        &self.data[i * self.cols..(i + 1) * self.cols]
+    }
+
     pub fn transpose(&self) -> Matrix {
-        let mut out = Matrix::zeros(self.cols, self.rows);
-        for i in 0..self.rows {
-            for j in 0..self.cols {
-                out[(j, i)] = self[(i, j)];
-            }
-        }
-        out
+        let columns = (0..self.cols).flat_map(|j| (0..self.rows).map(move |i| self[(i, j)]));
+        Self::from_row_major(self.cols, self.rows, columns.collect())
     }
 
-    /// Standard `self · other`.
-    ///
-    /// Cache-friendly `ikj` accumulation, parallelized over output rows with rayon for large
-    /// operands. Each output element accumulates in the same `k` order as the serial version,
-    /// so the result is **bit-identical** regardless of thread count (no floating-point reorder).
-    pub fn matmul(&self, other: &Matrix) -> Matrix {
-        assert_eq!(self.cols, other.rows, "matmul dimension mismatch");
-        let mut out = Matrix::zeros(self.rows, other.cols);
-        if out.data.is_empty() {
-            return out;
-        }
-        let (inner, ncol) = (self.cols, other.cols);
-        let (a, b) = (&self.data, &other.data);
-        let row = |i: usize, out_row: &mut [f64]| {
-            let a_row = &a[i * inner..i * inner + inner];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik == 0.0 {
-                    continue;
-                }
-                let b_row = &b[k * ncol..k * ncol + ncol];
-                for (out_j, &bkj) in out_row.iter_mut().zip(b_row) {
-                    *out_j += aik * bkj;
+    /// Row `i` of `self · other`, added to `out`: the rows of `other`, each weighted by one element of
+    /// this matrix. Zero weights are common here (blocks of atoms that do not meet) and are skipped.
+    fn accumulate_product_row(&self, i: usize, other: &Matrix, out: &mut [f64]) {
+        for (k, &weight) in self.row(i).iter().enumerate() {
+            if weight != 0.0 {
+                for (total, element) in out.iter_mut().zip(other.row(k)) {
+                    *total += weight * element;
                 }
             }
-        };
-        // Parallelize only when there is enough work to amortize rayon's overhead.
-        if self.rows.saturating_mul(ncol).saturating_mul(inner) >= 1 << 15 {
-            use rayon::prelude::*;
-            out.data
-                .par_chunks_mut(ncol)
-                .enumerate()
-                .for_each(|(i, out_row)| row(i, out_row));
+        }
+    }
+
+    fn product(&self, other: &Matrix, parallel: bool) -> Matrix {
+        assert!(
+            self.cols == other.rows,
+            "a {}x{} matrix cannot multiply a {}x{} one",
+            self.rows,
+            self.cols,
+            other.rows,
+            other.cols
+        );
+        let mut out = Matrix::zeros(self.rows, other.cols);
+        // `chunks` has no meaning for rows of no length.
+        let width = other.cols.max(1);
+        let fill = |(i, row): (usize, &mut [f64])| self.accumulate_product_row(i, other, row);
+        if parallel {
+            out.data.par_chunks_mut(width).enumerate().for_each(fill);
         } else {
-            for (i, out_row) in out.data.chunks_mut(ncol).enumerate() {
-                row(i, out_row);
-            }
+            out.data.chunks_mut(width).enumerate().for_each(fill);
         }
         out
     }
 
-    /// Always-sequential `self · other` (cache-friendly `ikj`). Use inside an outer rayon loop
-    /// (e.g. the per-DOF CPHF solves) where the surrounding parallelism already saturates the
-    /// cores, so an inner parallel matmul would only add work-stealing overhead. Bit-identical to
-    /// [`Matrix::matmul`].
-    pub fn matmul_seq(&self, other: &Matrix) -> Matrix {
-        assert_eq!(self.cols, other.rows, "matmul dimension mismatch");
-        let mut out = Matrix::zeros(self.rows, other.cols);
-        if out.data.is_empty() {
-            return out;
-        }
-        let (inner, ncol) = (self.cols, other.cols);
-        let (a, b) = (&self.data, &other.data);
-        for (i, out_row) in out.data.chunks_mut(ncol).enumerate() {
-            let a_row = &a[i * inner..i * inner + inner];
-            for (k, &aik) in a_row.iter().enumerate() {
-                if aik == 0.0 {
-                    continue;
-                }
-                let b_row = &b[k * ncol..k * ncol + ncol];
-                for (out_j, &bkj) in out_row.iter_mut().zip(b_row) {
-                    *out_j += aik * bkj;
-                }
-            }
-        }
-        out
-    }
-
-    /// Frobenius inner product `Σ_ij A_ij B_ij` (used for energies `½Σ P(H+F)`).
-    /// Overwrite this matrix's contents from another of the same shape, **without reallocating**.
+    /// `self · other`, on several threads where the product is large enough to be worth it.
     ///
-    /// For reusing a buffer that is about to be overwritten anyway — an SCF history slot, say —
-    /// instead of dropping its allocation and taking a fresh one for the clone that replaces it.
+    /// A row of the result is summed by one thread in a fixed order, so the number of threads does not
+    /// change a bit of it.
+    pub fn matmul(&self, other: &Matrix) -> Matrix {
+        let work = self.rows.saturating_mul(self.cols);
+        self.product(other, work.saturating_mul(other.cols) >= PARALLEL_WORK)
+    }
+
+    /// [`Matrix::matmul`] on the calling thread, for use inside a loop that is parallel already. The
+    /// two agree to the last bit.
+    pub fn matmul_seq(&self, other: &Matrix) -> Matrix {
+        self.product(other, false)
+    }
+
+    /// The matrix times a number.
+    pub(crate) fn scaled(mut self, factor: f64) -> Matrix {
+        self.as_mut_slice().iter_mut().for_each(|v| *v *= factor);
+        self
+    }
+
+    /// Overwrite the elements with those of a matrix of the same shape, keeping the allocation.
     pub fn copy_from(&mut self, other: &Matrix) {
         debug_assert_eq!((self.rows, self.cols), (other.rows, other.cols));
         self.data.copy_from_slice(&other.data);
     }
 
+    /// `Σ_ij A_ij B_ij`, the trace of `Aᵀ B`: an energy, when one is a density and the other a Fock
+    /// matrix.
     pub fn frobenius_dot(&self, other: &Matrix) -> f64 {
         debug_assert_eq!(self.data.len(), other.data.len());
-        self.data.iter().zip(&other.data).map(|(a, b)| a * b).sum()
+        let products = self.data.iter().zip(&other.data).map(|(a, b)| a * b);
+        products.sum()
+    }
+
+    fn view(&self) -> faer::MatRef<'_, f64> {
+        faer::MatRef::from_row_major_slice(&self.data, self.rows, self.cols)
+    }
+
+    /// This matrix as a factor: itself, or its transpose without a copy.
+    fn factor(&self, side: Side) -> faer::MatRef<'_, f64> {
+        match side {
+            Side::Normal => self.view(),
+            Side::Transposed => self.view().transpose(),
+        }
+    }
+
+    /// `op(a) · op(b)` by faer's blocked multiplication, which is much the fastest of the products here
+    /// on matrices that do not fit a cache.
+    ///
+    /// It groups the sums differently from [`Matrix::matmul`], so the two differ in the last digits.
+    /// The grouping follows from the shapes and not from the threads, so a run is still reproducible.
+    pub fn gemm(&self, a_side: Side, b: &Matrix, b_side: Side, parallel: bool) -> Matrix {
+        let (left, right) = (self.factor(a_side), b.factor(b_side));
+        assert!(
+            left.ncols() == right.nrows(),
+            "a {}x{} factor cannot multiply a {}x{} one",
+            left.nrows(),
+            left.ncols(),
+            right.nrows(),
+            right.ncols()
+        );
+        let (rows, cols) = (left.nrows(), right.ncols());
+        let mut out = Matrix::zeros(rows, cols);
+        if out.data.is_empty() {
+            return out;
+        }
+        let threads = if parallel {
+            faer::Par::rayon(0)
+        } else {
+            faer::Par::Seq
+        };
+        faer::linalg::matmul::matmul(
+            faer::MatMut::from_row_major_slice_mut(&mut out.data, rows, cols),
+            faer::Accum::Replace,
+            left,
+            right,
+            1.0,
+            threads,
+        );
+        out
     }
 }
 
-/// How a factor enters a product: as itself, or transposed.
-///
-/// Transposing through a *view* rather than a copy is most of the point. `Cvᵀ F Co` and
-/// `Cv U Coᵀ` are the two products the CPHF runs thousands of times, and building the transpose
-/// with [`Matrix::transpose`] each time allocates and fills an `nao × n_occ` matrix for nothing —
-/// faer reads a transposed view at zero cost by swapping the strides.
+/// Whether a factor of [`Matrix::gemm`] enters as it is or transposed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Normal,
     Transposed,
 }
 
-impl Matrix {
-    fn faer_view(&self) -> faer::MatRef<'_, f64> {
-        faer::MatRef::from_row_major_slice(&self.data, self.rows, self.cols)
-    }
-
-    /// `op(a) · op(b)`, through faer's blocked GEMM.
-    ///
-    /// The hand-written `ikj` loop this replaces is cache-friendly but scalar: it does not block
-    /// for L2, does not use FMA lanes, and cannot reuse a packed panel across output columns. On
-    /// the 102-atom analytic Hessian the two CPHF products were **48 % of the whole run** — more
-    /// than the Fock builds — which is not a ratio any amount of loop tidying was going to fix.
-    ///
-    /// The summation order differs from the `ikj` loop, so results move in the last ulp or two.
-    /// It is still deterministic for a given shape (faer's blocking depends on the dimensions, not
-    /// on thread scheduling), so runs remain reproducible; only the comparison against the *old*
-    /// code changes. That is the right trade here: this path feeds an iterative solver converged
-    /// to `1e-9` whose output is checked against finite differences.
-    pub fn gemm(&self, a_side: Side, b: &Matrix, b_side: Side, parallel: bool) -> Matrix {
-        let a_view = match a_side {
-            Side::Normal => self.faer_view(),
-            Side::Transposed => self.faer_view().transpose(),
-        };
-        let b_view = match b_side {
-            Side::Normal => b.faer_view(),
-            Side::Transposed => b.faer_view().transpose(),
-        };
-        assert_eq!(
-            a_view.ncols(),
-            b_view.nrows(),
-            "gemm dimension mismatch: {}x{} times {}x{}",
-            a_view.nrows(),
-            a_view.ncols(),
-            b_view.nrows(),
-            b_view.ncols()
-        );
-        let mut out = Matrix::zeros(a_view.nrows(), b_view.ncols());
-        if out.data.is_empty() {
-            return out;
-        }
-        let (rows, cols) = (out.rows, out.cols);
-        let dst = faer::MatMut::from_row_major_slice_mut(&mut out.data, rows, cols);
-        faer::linalg::matmul::matmul(
-            dst,
-            faer::Accum::Replace,
-            a_view,
-            b_view,
-            1.0_f64,
-            if parallel {
-                faer::Par::rayon(0)
-            } else {
-                faer::Par::Seq
-            },
-        );
-        out
-    }
-}
-
-impl std::ops::Index<(usize, usize)> for Matrix {
+impl Index<(usize, usize)> for Matrix {
     type Output = f64;
     #[inline]
-    fn index(&self, (i, j): (usize, usize)) -> &f64 {
-        &self.data[i * self.cols + j]
+    fn index(&self, (row, col): (usize, usize)) -> &f64 {
+        &self.data[row * self.cols + col]
     }
 }
-impl std::ops::IndexMut<(usize, usize)> for Matrix {
+
+impl IndexMut<(usize, usize)> for Matrix {
     #[inline]
-    fn index_mut(&mut self, (i, j): (usize, usize)) -> &mut f64 {
-        &mut self.data[i * self.cols + j]
+    fn index_mut(&mut self, (row, col): (usize, usize)) -> &mut f64 {
+        &mut self.data[row * self.cols + col]
     }
 }
 
-/// Symmetric eigendecomposition (faer, pure-Rust — no LAPACK/BLAS).
-///
-/// Returns `(eigenvalues, eigenvectors)` with eigenvalues in **ascending** order and
-/// the eigenvectors as the **columns** of the returned matrix, so `A = V diag(λ) Vᵀ`.
+/// The eigenvalues of a symmetric matrix, ascending, and its orthonormal eigenvectors as the columns
+/// of a matrix in the same order. Only the lower triangle is read.
 pub fn symmetric_eigen(a: &Matrix) -> Result<(Vec<f64>, Matrix)> {
-    let n = a.rows;
-    if a.cols != n {
-        return Err(Pm7Error::LinearAlgebra(
-            "symmetric_eigen requires a square matrix".to_string(),
-        ));
-    }
-    if n == 0 {
-        return Ok((Vec::new(), Matrix::zeros(0, 0)));
-    }
-    // A borrowed row-major view, not a copy. `Mat::from_fn` walked this matrix column-major over
-    // a row-major buffer — an `N²` strided read on every diagonalization, and there is one of
-    // those per SCF iteration, per k point, and per divide-and-conquer subsystem.
-    let eigen = a
-        .faer_view()
-        .self_adjoint_eigen(faer::Side::Lower)
-        .map_err(|e| Pm7Error::LinearAlgebra(format!("faer eigendecomposition failed: {e:?}")))?;
-    let s = eigen.S();
-    let u = eigen.U();
-
-    // The SCF aufbau occupies the lowest orbitals and faer's ordering is not guaranteed ascending,
-    // so it has to be enforced. In practice it comes back ascending already, and checking for that
-    // is `O(N)` against an `O(N²)` strided permutation copy — so the common case now writes the
-    // eigenvectors out row by row, contiguously, instead of column by column.
-    let ascending = (1..n).all(|i| s[i - 1] <= s[i]);
-    if ascending {
-        let values: Vec<f64> = (0..n).map(|k| s[k]).collect();
-        let mut vectors = Matrix::zeros(n, n);
-        for i in 0..n {
-            let row = &mut vectors.as_mut_slice()[i * n..(i + 1) * n];
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot = u[(i, j)];
-            }
-        }
-        return Ok((values, vectors));
-    }
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| s[i].partial_cmp(&s[j]).unwrap_or(std::cmp::Ordering::Equal));
-    let values: Vec<f64> = order.iter().map(|&k| s[k]).collect();
-    let mut vectors = Matrix::zeros(n, n);
-    for (new_col, &old_col) in order.iter().enumerate() {
-        for i in 0..n {
-            vectors[(i, new_col)] = u[(i, old_col)];
-        }
-    }
-    Ok((values, vectors))
+    symmetric_eigen_with(a, faer::get_global_parallelism())
 }
 
-/// Solve `A x = b` via faer's partial-pivot LU (pure-Rust — no LAPACK/BLAS).
-pub fn solve_linear(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+/// [`symmetric_eigen`] on the calling thread alone. The last bits of a parallel factorization depend on
+/// how many threads shared it; this one's never do.
+pub(crate) fn symmetric_eigen_sequential(a: &Matrix) -> Result<(Vec<f64>, Matrix)> {
+    symmetric_eigen_with(a, faer::Par::Seq)
+}
+
+fn symmetric_eigen_with(a: &Matrix, threads: faer::Par) -> Result<(Vec<f64>, Matrix)> {
+    use faer::linalg::evd;
     let n = a.rows;
-    if a.cols != n || b.len() != n {
-        return Err(Pm7Error::LinearAlgebra(
-            "solve_linear dimension mismatch".to_string(),
-        ));
+    if n != a.cols {
+        return Err(Pm7Error::LinearAlgebra(format!(
+            "only a square matrix has eigenvectors, and this one is {n}x{}",
+            a.cols
+        )));
     }
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((vec![], Matrix::zeros(0, 0)));
     }
-    use faer::linalg::solvers::Solve;
-    let fa = faer::Mat::<f64>::from_fn(n, n, |i, j| a[(i, j)]);
-    let rhs = faer::Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
-    let lu = fa.partial_piv_lu();
-    let x = lu.solve(&rhs);
-    let sol: Vec<f64> = (0..n).map(|i| x[(i, 0)]).collect();
-    // faer's LU does not error on a singular/near-singular system (it returns a huge,
-    // low-residual solution). The old Gaussian-elimination path returned `Err` on a tiny
-    // pivot so DIIS callers using `.ok()` fell back. Reproduce that: reject non-finite or
-    // unreasonably large solutions (for a well-posed DIIS system the coefficients are O(1)).
-    let bmax = b.iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1.0);
-    if sol.iter().any(|v| !v.is_finite()) || sol.iter().any(|v| v.abs() > 1.0e8 * bmax) {
-        return Err(Pm7Error::LinearAlgebra(
-            "singular or ill-conditioned linear solve".to_string(),
-        ));
+    let mut values = faer::diag::Diag::<f64>::zeros(n);
+    let mut vectors = faer::Mat::<f64>::zeros(n, n);
+    let mut workspace = faer::dyn_stack::MemBuffer::new(evd::self_adjoint_evd_scratch::<f64>(
+        n,
+        evd::ComputeEigenvectors::Yes,
+        threads,
+        Default::default(),
+    ));
+    evd::self_adjoint_evd(
+        a.view(),
+        values.as_mut(),
+        Some(vectors.as_mut()),
+        threads,
+        faer::dyn_stack::MemStack::new(&mut workspace),
+        Default::default(),
+    )
+    .map_err(|reason| {
+        Pm7Error::LinearAlgebra(format!("the eigenvalue iteration failed: {reason:?}"))
+    })?;
+
+    let (values, vectors) = (values.as_ref().column_vector(), vectors.as_ref());
+
+    // The aufbau takes orbitals from the front, and faer does not promise an order.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&p, &q| values[p].total_cmp(&values[q]));
+
+    let ascending = order.iter().map(|&k| values[k]).collect();
+    let rows = (0..n).flat_map(|i| order.iter().map(move |&k| vectors[(i, k)]));
+    Ok((ascending, Matrix::from_row_major(n, n, rows.collect())))
+}
+
+/// How many times the largest right-hand side a solution may reach before the system counts as
+/// singular. The systems solved here have coefficients of order one.
+const LARGEST_GROWTH: f64 = 1.0e8;
+
+/// Solve `A x = b` by LU factorization with partial pivoting; a singular `A` is an error.
+pub fn solve_linear(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+    let n = b.len();
+    if (a.rows, a.cols) != (n, n) {
+        return Err(Pm7Error::LinearAlgebra(format!(
+            "{n} right-hand sides need a {n}x{n} matrix, and this one is {}x{}",
+            a.rows, a.cols
+        )));
     }
-    Ok(sol)
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let right = faer::MatRef::from_column_major_slice(b, n, 1);
+    let solution = a.view().partial_piv_lu().solve(right);
+    let x: Vec<f64> = (0..n).map(|i| solution[(i, 0)]).collect();
+
+    // The factorization goes through whatever the pivots, and shows a singular matrix only by the size
+    // of what comes out.
+    let limit = LARGEST_GROWTH * b.iter().fold(1.0, |m: f64, v| m.max(v.abs()));
+    if x.iter().all(|v| v.abs() <= limit) {
+        Ok(x)
+    } else {
+        Err(Pm7Error::LinearAlgebra(
+            "the matrix of a linear system is singular to working precision".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A full, unsymmetric matrix of short binary fractions, with a zero here and there.
+    fn sample(rows: usize, cols: usize) -> Matrix {
+        let element = |k: usize| ((k * 37 + 11) % 23) as f64 / 8.0 - 1.375;
+        Matrix::from_row_major(rows, cols, (0..rows * cols).map(element).collect())
+    }
+
+    fn largest_difference(a: &Matrix, b: &Matrix) -> f64 {
+        assert_eq!((a.rows, a.cols), (b.rows, b.cols));
+        let pairs = a.as_slice().iter().zip(b.as_slice());
+        pairs.fold(0.0, |m, (x, y)| m.max((x - y).abs()))
+    }
+
     #[test]
-    fn jacobi_diagonalizes_known_matrix() {
-        // [[2,1],[1,2]] -> eigenvalues 1, 3.
-        let a = Matrix::from_row_major(2, 2, vec![2.0, 1.0, 1.0, 2.0]);
-        let (vals, vecs) = symmetric_eigen(&a).unwrap();
-        assert!((vals[0] - 1.0).abs() < 1e-10);
-        assert!((vals[1] - 3.0).abs() < 1e-10);
-        // Reconstruct A = V Λ Vᵀ.
-        let mut lam = Matrix::zeros(2, 2);
-        lam[(0, 0)] = vals[0];
-        lam[(1, 1)] = vals[1];
-        let recon = vecs.matmul(&lam).matmul(&vecs.transpose());
-        for i in 0..2 {
-            for j in 0..2 {
-                assert!((recon[(i, j)] - a[(i, j)]).abs() < 1e-10);
+    fn every_product_is_the_sum_it_stands_for() {
+        // Large enough that `matmul` takes the parallel path for the second.
+        for (n, m, l) in [(3, 5, 4), (40, 30, 35), (3, 0, 2), (0, 3, 2), (2, 3, 0)] {
+            let (a, b) = (sample(n, m), sample(m, l));
+            let mut expected = Matrix::zeros(n, l);
+            for i in 0..n {
+                for j in 0..l {
+                    expected[(i, j)] = (0..m).map(|k| a[(i, k)] * b[(k, j)]).sum();
+                }
+            }
+            assert_eq!(a.matmul(&b), expected);
+            assert_eq!(a.matmul_seq(&b), expected);
+            let (at, bt) = (a.transpose(), b.transpose());
+            use Side::{Normal, Transposed};
+            for (x, s, y, t) in [
+                (&a, Normal, &b, Normal),
+                (&at, Transposed, &b, Normal),
+                (&a, Normal, &bt, Transposed),
+                (&at, Transposed, &bt, Transposed),
+            ] {
+                for parallel in [false, true] {
+                    assert!(largest_difference(&x.gemm(s, y, t, parallel), &expected) < 1.0e-12);
+                }
+            }
+            let trace: f64 = (0..n).map(|i| a.matmul(&at)[(i, i)]).sum();
+            assert!((a.frobenius_dot(&a) - trace).abs() < 1.0e-10);
+            assert_eq!(Matrix::identity(n).matmul(&a), a);
+        }
+    }
+
+    #[test]
+    fn the_eigenvectors_rebuild_the_matrix() {
+        let n = 12;
+        let half = sample(n, n);
+        let mut a = half.transpose();
+        for (x, y) in a.as_mut_slice().iter_mut().zip(half.as_slice()) {
+            *x += y;
+        }
+        let (values, vectors) = symmetric_eigen(&a).unwrap();
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+        let mut scaled = vectors.clone();
+        for i in 0..n {
+            for (k, value) in values.iter().enumerate() {
+                scaled[(i, k)] *= value;
             }
         }
+        let rebuilt = scaled.matmul(&vectors.transpose());
+        assert!(largest_difference(&rebuilt, &a) < 1.0e-12);
+        let overlap = vectors.transpose().matmul(&vectors);
+        assert!(largest_difference(&overlap, &Matrix::identity(n)) < 1.0e-13);
+        assert!(symmetric_eigen(&sample(2, 3)).is_err());
     }
 
     #[test]
-    fn eigen_reconstructs_asymmetric_eigenvectors() {
-        // Distinct eigenvalues -> eigenvector matrix is NOT symmetric; catches transpose bugs.
-        let a = Matrix::from_row_major(3, 3, vec![4.0, 1.0, 2.0, 1.0, 3.0, 0.0, 2.0, 0.0, 1.0]);
-        let (vals, vecs) = symmetric_eigen(&a).unwrap();
-        // ascending
-        assert!(vals[0] <= vals[1] && vals[1] <= vals[2]);
-        let mut lam = Matrix::zeros(3, 3);
-        for i in 0..3 {
-            lam[(i, i)] = vals[i];
+    fn a_linear_system_is_solved_or_refused() {
+        let mut a = sample(6, 6);
+        for i in 0..6 {
+            a[(i, i)] += 5.0;
         }
-        let recon = vecs.matmul(&lam).matmul(&vecs.transpose());
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!((recon[(i, j)] - a[(i, j)]).abs() < 1e-9, "recon[{i}][{j}]");
-            }
+        let expected = [1.0, -2.0, 0.5, 4.0, -0.25, 3.0];
+        let b = a.matmul(&Matrix::from_row_major(6, 1, expected.to_vec()));
+        for (x, y) in solve_linear(&a, b.as_slice()).unwrap().iter().zip(expected) {
+            assert!((x - y).abs() < 1.0e-13);
         }
-        // Columns orthonormal.
-        for j in 0..3 {
-            let nj: f64 = (0..3).map(|i| vecs[(i, j)] * vecs[(i, j)]).sum();
-            assert!((nj - 1.0).abs() < 1e-9);
+        // The bordered system of an extrapolation: zero on the diagonal, and still well posed.
+        let bordered = [2.0, 0.0, -1.0, 0.0, 6.0, -1.0, -1.0, -1.0, 0.0];
+        let bordered = Matrix::from_row_major(3, 3, bordered.to_vec());
+        let x = solve_linear(&bordered, &[0.0, 0.0, -1.0]).unwrap();
+        for (x, y) in x.iter().zip([0.75, 0.25, 1.5]) {
+            assert!((x - y).abs() < 1.0e-14);
         }
-    }
-
-    #[test]
-    fn solve_linear_basic() {
-        let a = Matrix::from_row_major(2, 2, vec![3.0, 2.0, 1.0, 2.0]);
-        let x = solve_linear(&a, &[7.0, 5.0]).unwrap();
-        // 3x+2y=7, x+2y=5 -> x=1, y=2.
-        assert!((x[0] - 1.0).abs() < 1e-12);
-        assert!((x[1] - 2.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn solve_diis_saddle_point() {
-        // DIIS-like bordered system: B = [[1,0.5,-1],[0.5,1,-1],[-1,-1,0]], rhs=[0,0,-1].
-        // Known solution: c0 = c1 = 0.5, lambda = 0.75.
-        let a = Matrix::from_row_major(3, 3, vec![1.0, 0.5, -1.0, 0.5, 1.0, -1.0, -1.0, -1.0, 0.0]);
-        let x = solve_linear(&a, &[0.0, 0.0, -1.0]).unwrap();
-        eprintln!("DIIS solve: {x:?}");
-        assert!((x[0] - 0.5).abs() < 1e-9, "c0={}", x[0]);
-        assert!((x[1] - 0.5).abs() < 1e-9, "c1={}", x[1]);
+        let singular = Matrix::from_row_major(2, 2, vec![1.0, 2.0, 2.0, 4.0]);
+        assert!(solve_linear(&singular, &[1.0, 1.0]).is_err());
+        assert!(solve_linear(&a, &[1.0]).is_err());
     }
 }

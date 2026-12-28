@@ -7,12 +7,12 @@
 //! * [`crate::dandc::partition`] grows a buffer around every subsystem core. Scanning every atom
 //!   for every core is `O(N²)`, which is enough on its own to stop divide and conquer being
 //!   linear — the partitioning happens once, but it happens over the whole system.
-//! * [`crate::pbc::images::PairList::periodic`] enumerates neighbour pairs. It looped over every
+//! * `crate::pbc::images::PairList::periodic` enumerates neighbour pairs. It looped over every
 //!   `A ≤ B` pair and, inside that, over every lattice image, so it was `O(N²·I)` for a list whose
 //!   *content* is `O(N·I)`: at a 7 Å cutoff almost every pair it examined was rejected.
 //!
 //! The grid lived inside `partition.rs` until 0.2.3 and moved here to serve both. It is a spatial
-//! *index* and nothing more: [`Grid::near`] returns a **superset** of what is within one edge
+//! *index* and nothing more: `Grid::near` returns a **superset** of what is within one edge
 //! length, and the caller filters by exact distance. That is what makes it safe to coarsen the
 //! edge when a caller asks for one so small the bucket count would not fit in memory — a larger
 //! edge keeps the superset property, a smaller one would break it.
@@ -127,7 +127,11 @@ impl Grid {
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    let n = [c[0] + dx, c[1] + dy, c[2] + dz];
+                    let n = [
+                        c[0].saturating_add(dx),
+                        c[1].saturating_add(dy),
+                        c[2].saturating_add(dz),
+                    ];
                     if (0..3).any(|k| n[k] < 0 || n[k] >= self.dims[k]) {
                         continue;
                     }
@@ -191,5 +195,47 @@ mod tests {
         let mut out = Vec::new();
         grid.near(Vec3::zero(), &mut out);
         assert!(out.is_empty());
+    }
+}
+
+/// Checked by `cargo kani`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every bucket number is inside the grid, and two cells have two: grids of up to 32 cells a side.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_cell_of_the_grid_has_a_bucket_of_its_own() {
+        let dims: [i64; 3] = kani::any();
+        kani::assume(dims.iter().all(|&d| 1 <= d && d <= 32));
+        let grid = Grid {
+            origin: Vec3::zero(),
+            edge: 1.0,
+            dims,
+            buckets: Vec::new(),
+        };
+        let (a, b): ([i64; 3], [i64; 3]) = (kani::any(), kani::any());
+        kani::assume((0..3).all(|k| 0 <= a[k] && a[k] < dims[k] && 0 <= b[k] && b[k] < dims[k]));
+        assert!(grid.slot(a) < (dims[0] * dims[1] * dims[2]) as usize);
+        assert!(grid.slot(a) != grid.slot(b) || a == b);
+    }
+
+    /// A point is put into a cell of the grid wherever it is; coordinates are finite by the time they get here.
+    #[kani::proof]
+    fn a_point_is_put_inside_the_grid() {
+        let dims: [i64; 3] = kani::any();
+        kani::assume(dims.iter().all(|&d| 1 <= d && d <= 1 << 40));
+        let (edge, origin, x): (f64, f64, f64) = (kani::any(), kani::any(), kani::any());
+        kani::assume(edge >= 1.0e-6 && edge.is_finite());
+        kani::assume(origin.is_finite() && x.is_finite());
+        let grid = Grid {
+            origin: Vec3::new(origin, 0.0, 0.0),
+            edge,
+            dims,
+            buckets: Vec::new(),
+        };
+        let cell = grid.cell_of(Vec3::new(x, 0.0, 0.0));
+        assert!((0..3).all(|k| 0 <= cell[k] && cell[k] < dims[k]));
     }
 }

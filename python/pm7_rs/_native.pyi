@@ -4,17 +4,24 @@
 A native extension carries no signatures a type checker can read, so without this file every call
 into it is `Any` and nothing downstream is checked either. The shapes here mirror the `#[pyo3(
 signature = ...)]` attributes in `src/python.rs`; `python/tests/test_native.py` exercises the same
-keywords, so a signature that drifts out of step here shows up there as a `TypeError` rather than
-as silence.
+keywords, and compares every signature below with the compiled one.
 
-Units at this boundary are the ones the docstrings state: Ångström for positions and cells, eV for
-energies, eV/Å for forces, eV/Å³ for stress.
+Arguments are in atomic units, but for the width in a `Smearing`, which is in eV here. The compiled
+functions return nested lists; `pm7_rs.native` is what to call, and turns those into NumPy arrays and
+adds the atomic-unit twin of every key in eV or Debye. `SinglePointResult` is what its `single_point`
+returns.
 """
 
 from typing import Any, Literal, Sequence, TypedDict
 
+import numpy as np
+from numpy.typing import NDArray
+
+FloatArray = NDArray[np.float64]
+
 Vector = Sequence[float]
 Matrix3 = Sequence[Sequence[float]]
+#: The kind, the width in eV, and the order.
 Smearing = tuple[str, float, int]
 # The accepted values, exported for callers who want to constrain their own code. The function
 # signatures below take a plain `str` rather than these: the extension validates at run time and
@@ -23,34 +30,62 @@ Smearing = tuple[str, float, int]
 # method name from a config file does — a type error for no benefit.
 Method = Literal["pm7", "pm7-ts", "pm7-", "pm7-minus", "pm7-hh", "pm7-sparkle"]
 Reference = Literal["auto", "rhf", "r", "uhf", "u"]
-PbcMode = Literal["ewald", "mopac"]
+PbcMode = Literal["ewald"]
+
+class StabilityResult(TypedDict):
+    lowest_ev: float
+    lowest_hartree: float
+    #: `None` when the solution is already unrestricted.
+    lowest_triplet_ev: float | None
+    lowest_triplet_hartree: float | None
+    unstable: bool
+    #: What `stability="follow"` gained, or `None`.
+    lowered_ev: float | None
+    lowered_hartree: float | None
 
 class SinglePointResult(TypedDict, total=False):
-    """Keys marked *periodic* appear only when `cell` was given."""
+    """A key that names no unit is in atomic units. Those marked *periodic* need a `cell`."""
 
     energy_ev: float
-    #: Mermin **electronic** free energy `E - TS` at the smearing width; equals `energy_ev`
+    energy_hartree: float
+    #: Mermin **electronic** free energy `E - TS` at the smearing width; equals the energy
     #: exactly when there is no smearing. Not a thermochemical Gibbs free energy.
     free_energy_ev: float
+    free_energy_hartree: float
     heat_of_formation_kcal: float
-    charges: list[float]
-    dipole_debye: list[float]
-    dipole_point_charge_debye: list[float]
-    dipole_sp_hybrid_debye: list[float]
-    dipole_pd_hybrid_debye: list[float]
-    dipole_origin_bohr: list[float]
-    homo_ev: float
-    lumo_ev: float
-    homo_ev_beta: float | None
-    lumo_ev_beta: float | None
-    gap_ev: float | None
-    orbital_source: str
-    mo_energies_ev: list[float]
-    n_occ: int
-    field_ev: float | None
     electronic_ev: float
+    electronic_hartree: float
     core_ev: float
-    energy_hartree: float
+    core_hartree: float
+    field_ev: float | None
+    field_hartree: float | None
+    #: (N,)
+    charges: FloatArray
+    #: (3,) each.
+    dipole_debye: FloatArray
+    dipole_e_bohr: FloatArray
+    dipole_point_charge_debye: FloatArray
+    dipole_point_charge_e_bohr: FloatArray
+    dipole_sp_hybrid_debye: FloatArray
+    dipole_sp_hybrid_e_bohr: FloatArray
+    dipole_pd_hybrid_debye: FloatArray
+    dipole_pd_hybrid_e_bohr: FloatArray
+    dipole_origin_bohr: FloatArray
+    homo_ev: float | None
+    homo_hartree: float | None
+    lumo_ev: float | None
+    lumo_hartree: float | None
+    homo_ev_beta: float | None
+    homo_hartree_beta: float | None
+    lumo_ev_beta: float | None
+    lumo_hartree_beta: float | None
+    gap_ev: float | None
+    gap_hartree: float | None
+    orbital_source: str
+    #: (nao,)
+    mo_energies_ev: FloatArray
+    mo_energies_hartree: FloatArray
+    n_occ: int
     unrestricted: bool
     #: `<S^2>`, MOPAC's `(S**2)`. `None` for a restricted run — where it is `S(S+1)` by
     #: construction — and for a k-mesh run. The gap between this and `S(S+1)` is the spin
@@ -62,17 +97,42 @@ class SinglePointResult(TypedDict, total=False):
     charge: float
     multiplicity: int
     reference: str
+    #: Present when `stability` was `"check"` or `"follow"`; `None` where nothing could be analysed.
+    stability: StabilityResult | None
     # Periodic only.
-    stress: list[list[float]]
-    stress_voigt: list[float]
+    periodicity: int
+    #: (3, 3), a lattice vector per row, in the order they were given.
+    cell_bohr: FloatArray
+    cell_angstrom: FloatArray
+    #: (3, 3), Hartree/Bohr^d with d the number of periodic directions. Absent under a field.
+    stress: FloatArray
+    #: (6,), xx yy zz yz xz xy.
+    stress_voigt: FloatArray
+    #: The same two per volume of a crystal, per area of a layer, per length of a chain.
+    stress_ev_per_angstrom3: FloatArray
+    stress_voigt_ev_per_angstrom3: FloatArray
+    stress_ev_per_angstrom2: FloatArray
+    stress_voigt_ev_per_angstrom2: FloatArray
+    stress_ev_per_angstrom: FloatArray
+    stress_voigt_ev_per_angstrom: FloatArray
+    pressure_hartree_per_bohr3: float
     pressure_gpa: float
-    fermi_ev: float
-    entropy_ev: float
-    n_kpoints: int
+    volume_bohr3: float
     volume_angstrom3: float
-    ewald_ev: float
-    background_ev: float
-    makov_payne_ev: float
+    n_kpoints: int
+    #: (n_kpoints, nao)
+    band_energies_ev: FloatArray
+    band_energies_hartree: FloatArray
+    fermi_ev: float | None
+    fermi_hartree: float | None
+    entropy_ev: float | None
+    entropy_hartree: float | None
+    ewald_ev: float | None
+    ewald_hartree: float | None
+    background_ev: float | None
+    background_hartree: float | None
+    makov_payne_ev: float | None
+    makov_payne_hartree: float | None
 
 def single_point(
     numbers: Sequence[int],
@@ -95,7 +155,7 @@ def single_point(
     use_diis: bool | None = ...,
     field: Vector | None = ...,
     dipole_origin: str | None = ...,
-) -> SinglePointResult: ...
+) -> dict[str, Any]: ...
 def gradient(
     numbers: Sequence[int],
     positions: Sequence[Vector],
@@ -188,6 +248,7 @@ def optimize(
     stress_tol: float | None = ...,
     max_iter: int | None = ...,
     stability_every: int | None = ...,
+    dandc: float | None = ...,
 ) -> dict[str, Any]: ...
 def frequencies(
     numbers: Sequence[int],
@@ -208,9 +269,9 @@ def frequencies(
     stability: str | None = ...,
     exchange_cutoff: tuple[float, float] | None = ...,
     use_diis: bool | None = ...,
-    projection: str | None = ...,
     field: Vector | None = ...,
     dipole_origin: str | None = ...,
+    projection: str | None = ...,
 ) -> dict[str, Any]: ...
 def hessian(
     numbers: Sequence[int],
@@ -257,7 +318,7 @@ def phonons(
     dipole_origin: str | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Vector | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
 ) -> dict[str, Any]: ...
 def dfpt(
@@ -273,7 +334,7 @@ def dfpt(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Vector | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -302,7 +363,7 @@ def dielectric_with_extent(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Vector | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -313,6 +374,7 @@ def dielectric_with_extent(
     dfpt_tolerance: float | None = ...,
     dfpt_max_iterations: int | None = ...,
     dfpt_mixing: float | None = ...,
+    field: Vector | None = ...,
 ) -> dict[str, Any]: ...
 def born_charges(
     numbers: Sequence[int],
@@ -325,7 +387,7 @@ def born_charges(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Vector | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -337,6 +399,9 @@ def born_charges(
     dfpt_max_iterations: int | None = ...,
     dfpt_mixing: float | None = ...,
     lo_to_direction: Vector | None = ...,
+    long_range: str | None = ...,
+    keep_response: bool = ...,
+    field: Vector | None = ...,
 ) -> dict[str, Any]: ...
 def molden(
     numbers: Sequence[int],
@@ -456,7 +521,7 @@ def vibrations(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Vector | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     field: Vector | None = ...,
     dipole_origin: str | None = ...,
@@ -486,7 +551,7 @@ def polarizability(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Sequence[float] | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -511,7 +576,7 @@ def dielectric_origin_sensitivity(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Sequence[float] | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -534,7 +599,7 @@ def static_dielectric(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Sequence[float] | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,
@@ -558,7 +623,7 @@ def berry_polarization(
     pbc: Sequence[bool] | None = ...,
     kpoints: Sequence[int] | None = ...,
     kpoint_shift: Sequence[float] | None = ...,
-    smearing: tuple[str, float, int] | None = ...,
+    smearing: Smearing | None = ...,
     pbc_mode: str | None = ...,
     scf_tolerance: float | None = ...,
     max_scf: int | None = ...,

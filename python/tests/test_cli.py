@@ -299,39 +299,20 @@ def test_phonons_defaults_to_the_zone_centre_without_a_supercell(diamond):
     assert "cm^-1" in out, out
 
 
-def test_a_q_finer_than_the_mesh_warns(diamond):
-    """The sampling limit is announced rather than returned silently.
+def test_a_long_wave_is_answered_on_a_coarse_mesh(diamond):
+    """At `q = 1/160` the three acoustic modes are close to zero, on a mesh with a step of 1/3 as well.
 
-    An `n x n x n` mesh cannot resolve `q << 1/n`: the response couples k with a k+q the sampling
-    cannot tell from k. The solve still converges -- to the answer for a question the mesh could
-    not pose -- and diamond on a 3^3 mesh at q = 1/160 comes back with acoustic modes near
-    -3000 cm^-1. It used to come back with no indication at all.
+    They were near -3000 and -230 cm^-1 before 1.0.0, with a warning that the mesh could not hold the wave.
     """
     code, out, err = run(
-        "dfpt", diamond, "--kpoints", "3", "3", "3", "--qpoints", "0.00625,0,0"
+        "dfpt", diamond, "--kpoints", "3", "3", "3", "--qpoints", "0.00625,0,0", "--json"
     )
     assert code == 0, err
-    assert "finer than half the k-mesh step" in err, err
+    import json
 
-
-def test_the_warning_can_be_silenced(diamond, monkeypatch):
-    import os
-    import subprocess
-    import sys
-
-    environment = dict(os.environ, PM7_QUIET="1")
-    done = subprocess.run(
-        [
-            sys.executable, "-m", "pm7_rs", "dfpt", diamond,
-            "--kpoints", "3", "3", "3", "--qpoints", "0.00625,0,0",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        env=environment,
-    )
-    assert done.returncode == 0, done.stderr
-    assert "finer than half the k-mesh step" not in done.stderr
+    acoustic = sorted(json.loads(out)["frequencies_cm"][0])[:3]
+    assert 5.0 < acoustic[0] and acoustic[2] < 30.0, acoustic
+    assert "finer than" not in err, err
 
 
 # --- the command line is a fourth layer, and it was missed ---------------------------------
@@ -365,19 +346,13 @@ def test_frequencies_on_a_cell_are_the_crystals_and_not_the_isolated_molecules(d
     assert max(want) > 1000.0, "fixture no longer distinguishes the two answers"
 
 
-def test_infrared_on_a_cell_is_refused_by_name_rather_than_by_an_internal(diamond):
-    """The refusal has to say what to do instead.
-
-    This used to die on "dipole derivatives need the retained CPHF orbital response" — true, and
-    useless: it names an internal rather than the fact that a crystal's dipole is not a function of
-    its density. The ASE calculator refused it properly and the library did not, so every other
-    surface got the internal message.
-    """
-    code, out, err = run("frequencies", diamond, "--ir")
-    assert code != 0
-    message = (out + err).lower()
-    assert "born" in message, message
-    assert "orbital response" not in message, message
+def test_infrared_on_a_cell_comes_from_its_born_charges(diamond):
+    """Refused through 0.2.4. Diamond's two atoms are equivalent, so nothing in it absorbs."""
+    code, out, err = run("frequencies", diamond, "--ir", "--json")
+    assert code == 0, err
+    result = json.loads(out)
+    assert max(result["frequencies_cm"]) > 100.0
+    assert max(result["ir_intensities_km_per_mol"]) < 1.0e-6
 
 
 def test_the_hessian_mode_exists_and_is_square(diamond):

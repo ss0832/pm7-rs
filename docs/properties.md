@@ -14,8 +14,8 @@ quantity uses, and which index of `Z*` is the field index all follow from them.
 
 ## External electric field
 
-`Pm7Options::field` takes an `ExternalField` in **volts per Ångström**, in MOPAC's `FIELD=`
-convention — the vector is the *potential gradient*, not the physical field, so
+`Pm7Options::field` takes an `ExternalField` in **atomic units** (one is 51.422 V/Å), or from the V/Å of
+MOPAC's `FIELD=` with `ExternalField::from_volts_per_angstrom`. The convention is MOPAC's — the vector is the *potential gradient*, not the physical field, so
 
 ```text
 E(F) = E₀ + F · μ            (C-1;  F = −E_physical)
@@ -56,8 +56,8 @@ Divide and conquer refuses a field outright, because each subsystem builds its o
 ## Dipole moment
 
 `Pm7Result::dipole` is a `DipoleBreakdown` — point-charge, s–p hybrid and p–d hybrid terms
-separately, in Debye, mirroring MOPAC's `POINT-CHG./HYBRID/SUM` print. `dipole_debye` remains and
-equals `total()`.
+separately, in e·Bohr, mirroring MOPAC's `POINT-CHG./HYBRID/SUM` print. `dipole_debye` is
+the total in Debye.
 
 ### Three operators, and which is which
 
@@ -92,7 +92,9 @@ ion. MOPAC does the same thing by disabling recentring under `FORCE`.
 The point-charge term is kept **only along non-periodic directions**. Along a lattice vector it is
 not an observable — shifting an atom by one translation changes it — so what is reported there is
 not a dipole at all. Across a non-periodic direction it is an ordinary dipole per cell, and it is
-exactly what the transverse Born charges measure. The mask is per axis for that reason.
+exactly what the transverse Born charges measure. The part of that term along the lattice vectors is projected out, whichever way the
+layer or the chain is turned. The hybrid terms belong to one atom each and are kept in all directions, so the total can
+have a part along the lattice too.
 
 The quantity that *is* defined along a lattice vector is the **Berry-phase polarization**, and it is
 a separate entry point (`berry_polarization`) rather than a repair to the dipole, because it is
@@ -177,7 +179,9 @@ where the density available is the `T = 0` block rather than the whole solution.
 `stability="check"` on any entry point, `pm7_rs.scf_stability(...)` / `PM7.get_scf_stability()` /
 `pm7_rs::stability::check` on their own, `--stability check` on both command lines. **Off by
 default.** See [scope.md](scope.md) for which of Seeger and Pople's channels are implemented and
-[theory.md](theory.md) for the operator.
+[theory.md](theory.md) for the operator. Without it, the default SCF still leaves a saddle that lies
+within its own spin treatment in a molecule of up to 36 orbitals, an unrestricted run, or one with a frontier gap below
+10 eV.
 
 `"follow"` acts instead of reporting: rotate along the unstable eigenvector, re-converge, keep
 whichever solution is lower. It cannot make an answer worse, and when it changes the spin reference
@@ -267,8 +271,8 @@ true derivative; see [fidelity.md](fidelity.md).
 | field | definition | convention |
 |---|---|---|
 | `born[A][(a, b)]` | `∂²E / ∂f_a ∂R_{A,b}` | **C-5: `a` is the field index, `b` the displacement index.** Not symmetric in general. |
-| `polarizability[(a, b)]` | `∂μ_a/∂f_b` per cell, no volume factor | defined in **any** dimension |
-| `dielectric[(a, b)]` | `δ_ab − (4π/Ω) ∂²E/∂f_a ∂f_b` | C-6; the minus follows from C-1. **3-D only** — with no volume it is left as the identity. For a chain or a slab use `dielectric_with_extent`, below. |
+| `polarizability[(a, b)]` | `∂μ_a/∂f_b` per cell, in Bohr³ | defined in **any** dimension. Negative for an ordinary material, because `f` has the sign of MOPAC's `FIELD=` and not that of the physical field (C-1): the polarizability in the textbook sense is minus this |
+| `dielectric[(a, b)]` | `δ_ab − (4πe²/Ω) ∂²E/∂f_a ∂f_b` | C-6; the minus follows from C-1. **3-D only** — with no volume it is left as the identity. For a chain or a slab use `dielectric_with_extent`, below. |
 
 ### `polarizability()` on its own
 
@@ -303,7 +307,7 @@ vacuum must not change `ε` — and it would if the code took the cell height.
 The conversion is a depolarization problem rather than a division. `α` here is the response to the
 **external** field, so for a slab polarized along its normal the depolarizing field is already
 inside it; dividing and adding one would count the screening once and the shape not at all. With
-`χ = −(∂μ/∂f)/(measure · extent)` and `N` the depolarization factor,
+`χ = −e²(∂μ/∂f)/(measure · extent)` and `N` the depolarization factor,
 
 ```text
 ε = 1 + 4πχ / (1 − 4πNχ)
@@ -326,7 +330,7 @@ Two combinations come back alongside, and the extent **cannot change them**:
 (ε_∥ − 1) d = 4π α_∥ / A          (1 − 1/ε_⊥) d = 4π α_⊥ / A
 ```
 
-They are what a slab can quote with no convention at all; half the first is the Rytova–Keldysh
+`α` here is in Bohr³. They are what a slab can quote with no convention at all; half the first is the Rytova–Keldysh
 screening length. `axis_mixing` reports how much of `α` couples the distinguished axis to its
 complement, because a depolarization factor is a per-principal-axis quantity and this says how much
 the conversion assumed. Zero means the axis is a principal direction and nothing was lost.
@@ -348,7 +352,7 @@ can catch it, and both are in `tests/born.rs`.
 `static_dielectric_tensor` adds what the ions contribute:
 
 ```text
-ε⁰_ab = ε^∞_ab + (4π/Ω) Σ_m (Z*·e_m)_a (Z*·e_m)_b / ω_m²
+ε⁰_ab = ε^∞_ab + (4πe²/Ω) Σ_m (Z*·e_m)_a (Z*·e_m)_b / ω_m²
 ```
 
 summed over the **optical** modes of the zone-centre dynamical matrix, with `e_m` the mass-weighted
@@ -366,52 +370,37 @@ diagonalized, so the three largest overlaps with it are the acoustic branch — 
 exactly three whatever the frequencies do. `skipped_modes` is therefore always three, and asserting
 it checks that the projection is wired in.
 
-Through 0.2.2 this was a magnitude test: `SOFT_MODE_FLOOR = 1e-6` in eV/(Å²·amu), with everything
-below it dropped. The argument for it was that it sat in a measured gap — the acoustic branch landed
-between `1e-17` and `5e-15` on the cells it was developed against, and the softest genuine optical
-mode at about `2.5e-2`. But that is a statement about those cells, not about the quantity: a
-frequency carries real physics at every magnitude, and a ferroelectric near its transition has
-exactly the soft optical mode the floor would have swallowed — from the sum that mode dominates.
-
-**A soft mode still makes this meaningless, and now says so.** An optical mode with `ω² ≤ 0` is
+**A soft mode makes this meaningless, and is reported.** An optical mode with `ω² ≤ 0` is
 counted in `soft_optical_modes`, which is non-zero only when the geometry is not at a minimum; the
 ionic term is then missing whatever those modes would have carried, which for a soft mode is most
 of it. `softest_kept` is the smallest `ω²` actually used — small means one nearly-soft mode
 dominates the answer. 3-D only: both halves carry a `4π/Ω` that needs `Ω` to be a volume.
 
-#### The unit conversion was wrong by 347, and only Lyddane–Sachs–Teller said so
-
-Worth recording, because it is the shape of error a dimensional argument cannot catch. The first
-version of this returned an ionic contribution of `0.000256` for NaCl on top of an `ε^∞` of
-`1.0119` — which reads as a small correction to a weakly polarizable crystal, and is wrong by two
-and a half orders of magnitude.
-
-**LST is what said so.** `ε⁰/ε^∞ = (ω_LO/ω_TO)²` for a cubic diatomic crystal, and its right-hand
-side comes from the dynamical matrix with and without the non-analytic term — sharing none of the
-unit conversion being checked. It required `0.0889` where the code gave `0.000256`, a ratio of
-**347.0121**, which is `HARTREE_TO_EV · a₀⁴` to five figures. A clean constant ratio is a unit error
-rather than physics. The conversion is `4π a₀²/Ω` now and LST agrees to `1.0000`
-(`1.100809` against `1.100810`).
-
-A dimensional re-derivation would have been checking the arithmetic against itself: the derivation
-said `HARTREE_TO_EV · a₀²`, one factor of `HARTREE_TO_EV` off what the phonons require.
-`tests/static_dielectric.rs` pins it from both sides — the ionic crystal against LST, and diamond
-against zero. The second is not redundant: any constant times a vanishing Born charge is still zero,
-so a scale test cannot catch a spurious contribution and the diamond test can.
+Two checks hold it in place. For a cubic crystal of two atoms the Lyddane–Sachs–Teller relation
+`ε⁰/ε^∞ = (ω_LO/ω_TO)²` ties it to the dynamical matrix with and without the non-analytic term; and
+since both sides carry the same `e²`, a molecule in a large box ties that to the polarizability the
+molecule has by itself (`tests/static_dielectric.rs`, `python/tests/test_v1_crystals.py`). Through 0.2.4
+the `e²` was missing from `ε^∞ − 1`, from the ionic term and from the LO–TO term, all of which came out
+27 times too small.
 
 ### LO–TO
 
 ```text
-D^NA_{Aα,Bβ}(q̂) = (4π/Ω) · (Σ_γ q̂_γ Z*_{A,γα})(Σ_δ q̂_δ Z*_{B,δβ}) / (q̂ · ε^∞ · q̂)
+D^NA_{Aα,Bβ}(q̂) = (4πe²/Ω) · (Σ_γ q̂_γ Z*_{A,γα})(Σ_δ q̂_δ Z*_{B,δβ}) / (q̂ · ε^∞ · q̂)
 ```
 
 The **field** index of `Z*` contracts with `q̂`; the displacement index is the force-constant index
-(C-7). Added to the force constants in eV/Bohr² **before** mass weighting.
+(C-7). Added to the force constants in Hartree/Bohr² **before** mass weighting.
 
 `NonAnalytic::matrix(q_hat)` builds it; `DfptResult::force_constants_with_lo_to` and
 `frequencies_cm_lo_to` apply it, and `ForceConstants` has the same two so either phonon route can
-use it. **3-D only**, and the caller must supply `q̂` — nothing is added implicitly, because the
-`q → 0` limit is direction dependent and a silently chosen direction is a wrong answer. Applying it
+use it. The caller must supply `q̂` — nothing is added implicitly, because the
+`q → 0` limit is direction dependent and a silently chosen direction is a wrong answer.
+
+In a chain or a slab the term is zero: the field of a long polarization wave falls off as `q` (a sheet)
+or `q² ln q` (a chain) instead of approaching a constant, so the branches meet at the zone centre and
+separate with `q`, which `dfpt` at a small `q` shows. A `q̂` that points out of the periodic directions is
+refused. Applying it
 away from the zone centre is refused: the macroscopic field is already inside `Φ(q)` there, and
 adding it again would count it twice.
 
@@ -423,8 +412,8 @@ unsplit ones, as `frequencies_cm_lo_to` — one list per q, `None` for a q away 
 ```python
 out = pm7_rs.dfpt(numbers, positions, cell, [[0, 0, 0]],
                   lo_to_direction=(1, 0, 0), kpoints=(3, 3, 3))
-out["frequencies_cm"][0]        # 245.7  245.7  245.7
-out["frequencies_cm_lo_to"][0]  # 245.7  245.7  288.5
+out["frequencies_cm"][0]        # LiF: 248.0  248.0  248.0
+out["frequencies_cm_lo_to"][0]  #      248.0  248.0  684.2
 ```
 
 The same argument works on `pm7_rs.phonons`, on `PM7.get_dfpt` and `PM7.get_phonons`, and as
@@ -432,20 +421,20 @@ The same argument works on `pm7_rs.phonons`, on `PM7.get_dfpt` and `PM7.get_phon
 and the transverse pair is untouched, which is the whole observable content of the splitting and is
 what `tests/dfpt_long_wavelength.rs` asserts.
 
-Through v0.2.1 none of that was reachable. The four methods above had **no caller anywhere in the
-repository**; what the bindings returned was the raw `D^NA` matrix, leaving a caller to add it to
-the force constants, mass-weight and re-diagonalize by hand — while this document said they were
-the way to use the term.
+### Infrared intensities of a crystal
+
+The Born charges are the dipole derivatives of a cell, so `vibrations(ir=True)`, `frequencies --ir` and
+`PM7.get_ir_intensities` give the intensities of the zone-centre modes, per cell and at the transverse
+frequencies. A metal has none.
 
 ### Two independent routes to check the field response against
 
-Everything above comes out of one CPHF. A cross-check that reuses the same solver checks the
-contraction and not the physics, so 0.2.2 added two routes that share as little with it as possible:
+Everything above comes out of one CPHF. Two routes share as little with it as possible:
 
 | route | what it checks | shares with CPHF | measured |
 |---|---|---|---|
 | `berry_polarization` | `Z*` from `∂P/∂R` instead of `∂²E/∂f∂R` | the Hamiltonian and the basis | `tests/pbc_berry.rs` |
-| `run_finite_field` | `α = Ω ∂P/∂𝓔` at finite field | only the SCF | ratio **1.0063** against the CPHF `α_xx` (0.146830 vs 0.145913) |
+| `run_finite_field` | `α = Ω ∂P/∂𝓔` at finite field | only the SCF | ratio **1.0063** on a four-point mesh, approaching 1 as `1/n²` |
 
 Both live in [pbc.md](pbc.md#polarization-and-a-field-along-a-lattice-vector), because they are
 periodic-structure machinery rather than properties in their own right. Neither is a prediction of
@@ -454,10 +443,7 @@ model's response consistently by more than one formalism.
 
 ### What PM7 gets right here, and what it does not
 
-`Z*` is **quantitative**: LiF gives `+1.033` against a measured ≈1.04.
-
-`ε^∞` is **qualitative**: 1.12 for diamond against 5.7, 1.01 for LiF against 1.92. PM7's minimal
-valence basis has no polarization functions, so the response is built entirely from transitions
-inside an s/p space and comes out low by a factor of two to five. This is the model, not the k mesh
-— both numbers are converged to four figures by a 5×5×5 mesh. The LO–TO splitting is built from
-both and inherits the weaker. See [fidelity.md](fidelity.md).
+`Z*` lands on experiment: LiF gives `+1.033` against a measured ≈1.04. `ε^∞` comes out about a quarter
+to a third low: 4.24 for diamond against 5.7, 1.32 for LiF against 1.92. A minimal valence basis has no
+polarization functions to respond with. `ε^∞` also converges slowly with the k mesh — LiF gives 1.57 on
+3×3×3 and 1.33 on 6×6×6 — so check it before quoting a value. See [fidelity.md](fidelity.md).

@@ -44,7 +44,7 @@ atoms.get_potential_energy(), atoms.get_forces(), atoms.get_stress()
 
 ## What makes this tractable: PM7 feathers to a point charge
 
-Beyond 7 Å every two-centre integral in PM7 becomes **exactly** the point-charge monopole
+Beyond 7 Å every two-centre **two-electron** integral in PM7 becomes **exactly** the point-charge monopole
 `q_A q_B / r` — not approximately, exactly, because the feathering in `integrals.rs` interpolates
 onto `to_point` and stays there. So the two-electron integral splits with no truncation anywhere:
 
@@ -60,18 +60,23 @@ functional form does.
 
 The same decomposition handles the core–core repulsion and the electron–core attraction.
 
-## Two modes
+The **resonance integrals** are not Coulomb integrals and do not end there. They decay with the
+overlap, which for diffuse valence shells is still electron-volts at 7 Å (Li₂ 3.6, K₂ 14, Pt₂ 2), so
+their neighbour list runs, element pair by element pair, to where they fall below `1e-9` eV.
+Through 0.2.4 it stopped at 7 Å.
 
-| `PbcMode` | What it is | When to use it |
-|---|---|---|
-| `Ewald` (default) | The split above. Absolutely convergent, independent of the Ewald splitting parameter, defined for charged cells, and the only mode with a stress. | Everything. |
-| `MopacCluster` | MOPAC's truncated image sum (`hcore.F90`, `solrot.F90`, `trunk`). | Reproducing MOPAC's own solid-state numbers. Γ point only; the absolute energy depends on the truncation distance. |
+`PbcOptions::mode` names this treatment `PbcMode::Ewald`, and it is the only one. `MopacCluster`, the
+truncated image sum of MOPAC (`hcore.F90`, `solrot.F90`, `trunk`), is a recognized name that is
+refused: it is not implemented. [scope.md](scope.md#periodic) has what that means for a comparison
+with MOPAC's solid-state numbers.
 
 ## k points
 
 `KMesh::Gamma` (the default) is the Γ point. `KMesh::grid(n1, n2, n3)` is a Γ-centred
-Monkhorst–Pack mesh; `KMesh::Explicit` takes a list of fractional points and weights. Time-reversal
-folding halves the number of points actually diagonalized.
+Monkhorst–Pack mesh; `KMesh::Explicit` takes such a mesh written out as a list of fractional points
+and weights, whole or folded by time reversal. A list that is not a uniform mesh is refused: the
+density of a mesh repeats with a supercell, and the exchange is built on that. Time-reversal folding
+halves the number of points actually diagonalized.
 
 **Use a k mesh for a small cell.** Γ-only sampling is not merely coarse, it is qualitatively wrong
 for the exchange: at Γ the density matrix `P(T)` does not decay with `T`, so the long-range
@@ -102,9 +107,8 @@ occupations are aufbau, which is right for an insulator and will oscillate for a
 entropy term is reported separately as `entropy_ev`, already carrying the sign that lowers the
 free energy, so the free energy and the internal energy stay distinguishable.
 
-Smearing is also what makes the *response* of a metal well defined, and the perturbation solver
-refuses a gapless mesh without it — see
-[below](#metals-need-smearing-and-that-is-the-gate).
+Without smearing, a cell whose highest occupied and lowest empty level coincide prints a warning, and
+the perturbation solver refuses it: its response is not defined — see [below](#metals-need-smearing).
 
 Both are available, and they are not interchangeable:
 
@@ -123,57 +127,46 @@ neither is the Gibbs free energy a normal-mode analysis would give — this crat
 frequencies and derives nothing from them (see [scope.md](scope.md)). The name is shared; the
 physics is not.
 
-Through v0.2.1 the free energy was described here but never assembled anywhere: the ASE
-calculator set `free_energy` to the internal energy, so a smeared run returned a force-inconsistent
-number (0.073 eV out on a two-atom lithium cell at a 0.3 eV width). Fixed in 0.2.2, with
-`tests/pbc_equivalence.rs` pinning both that the sum is formed and that forming it moves nothing
-when there is no entropy to add.
+### Any `q`, on any mesh
 
-### The k mesh has to be able to hold your `q`
+`dfpt` answers at every wavevector, whether the k mesh contains it or not. What the mesh decides is how well the
+ground state is sampled, as for the energy.
 
-The response couples `k` with `k + q`. An `n₁ × n₂ × n₃` mesh samples the zone in steps of `1/nᵢ`,
-so a `q` well inside one step asks the sampling to tell apart two points it cannot, and the answer
-degrades — **while still reporting `converged: true`**, because the linear solve did converge. It
-converged to the answer for a question the mesh could not pose.
+The exchange is what needs care. The mesh stands for a supercell, and in that supercell the exchange between two atoms goes
+to the nearest image. The ground state leaves the `G = 0` term of its lattice sum out. The response to a wave `q` takes the same
+sum, for the same images, and puts the phase of the wave on each. Were the wave put into the sum itself, the term left out
+would come back as `1/|q − q₀|²`, with `q₀` the nearest wavevector of the mesh: right at `q₀` and wrong without
+bound next to it. That was so before 1.0.0. Diamond on a `3³` mesh at `q = 1/160` had acoustic modes at −2979 and
+−231 cm⁻¹. They are at 11.3, 11.3 and 21.4.
 
-`max_A |Σ_B Φ_{Aα,Bβ}(q)|`, which the formalism requires to vanish as `q → 0`, on LiF at
-`q = 1/160` along `a₁`:
+`max_A |Σ_B Φ_{Aα,Bβ}(q)|`, which has to vanish as `q → 0`, on LiF at `q = 1/160` along `a₁`, where the largest force
+constant is about 1.1 eV/Bohr²:
 
-| mesh | residue (eV/Bohr²) |
-|---|---|
-| 3³ | 2.96e-1 |
-| 5³ | 6.75e-2 |
-| 7³ | 3.21e-2 |
+| mesh | before 1.0.0 (eV/Bohr²) | now |
+|---|---|---|
+| 3³ | 2.95e-1 | 1.97e-2 |
+| 5³ | 6.74e-2 | 2.20e-2 |
+| 7³ | 3.20e-2 | 2.23e-2 |
 
-It converges away with the mesh, so this is a sampling limit and not a defect in the construction:
-at `q = 0` the sum rule holds to `1.8e-15`, the Born sum rule `Σ_A Z*_A` to `2.2e-15`, and the
-non-analytic term's own `Σ_B D^NA(q̂)` to `2.6e-16`. On a mesh that resolves the wavevector the
-residue falls as `O(q)` — halving with each halving of `q`.
-
-What it looks like when it goes wrong is worth recognizing. Diamond, `3³` mesh, `q = 1/160`:
-
-```text
-q = 0.006250 0.000000 0.000000   (17 iterations)
-    -2977.1642 cm^-1
-     -231.3106 cm^-1
-       10.9946 cm^-1
-```
-
-Three near-zero acoustic modes are what belongs there. `pm7-rs` now prints a warning naming the
-mesh step and the divisions the wavevector would need; `PM7_QUIET` silences it. A warning rather
-than an error, because there is no sharp threshold — only a degradation — and a deliberately
-coarse survey is a legitimate thing to run.
+What is left belongs to that `q`: it falls as `O(q)`, halving with each halving of `q`, and hardly depends on the mesh. At `q = 0` the
+sum rule holds to `1.8e-15`, the Born sum rule `Σ_A Z*_A` to `2.2e-15`, and the non-analytic term's own
+`Σ_B D^NA(q̂)` to `2.6e-16`.
 
 `tests/dfpt_long_wavelength.rs` pins all of it: the exact identities, the `O(q)` approach, that the
 non-analytic term is scale-free in `q̂` (it is homogeneous of degree zero, so it cannot introduce a
-`1/q²`), and that the residue converges away with the mesh.
+`1/q²`), and that the residue is small on every mesh. `python/tests/test_v1_phase8.py` crosses the points of the mesh in one,
+two and three dimensions.
 
 ## Charged cells
 
 `charge ≠ 0` works in every dimensionality. The `G = 0` divergence is removed by a uniform
-neutralizing background (jellium), and the background's energy is reported separately as
-`background_ev` because it makes the absolute energy convention-dependent — that is physics, not
-an implementation choice, and hiding it would be worse.
+neutralizing background (jellium), which makes the absolute energy a matter of convention.
+
+`background_ev` is one term of the Ewald sum behind that energy, `−πQ²/(2α²V)` in a 3-D cell and
+zero in a slab or a chain, whose sums carry the background elsewhere. It depends on the splitting
+parameter `α`, which is chosen from the cell and the number of atoms, so it says that a background is there and
+how the sum was split. It is **not** the energy of the background, and subtracting it from the total gives no
+physical quantity.
 
 * The background exerts **no force** (it is uniform) but does contribute to the **stress**, through
   its volume dependence. `tests/stress.rs` finite-differences a charged cell's stress for exactly
@@ -214,7 +207,7 @@ analytic Hessian of the supercell repeat. From those:
 ```python
 out = native.phonons(numbers, positions, cell, [[0, 0, 0], [0.5, 0, 0]],
                      supercell=(2, 2, 2))                    # sum rule on by default
-e = np.asarray(out["modes"][0][0]) + 1j * np.asarray(out["modes"][0][1])   # one mode per column
+e = out["modes"][0][0] + 1j * out["modes"][0][1]             # one mode per column
 u = out["cartesian_modes"][0]                                # the displacements to move atoms by
 raw = native.phonons(numbers, positions, cell, [[0, 0, 0]],
                      supercell=(2, 2, 2), acoustic_sum_rule=False)
@@ -227,25 +220,19 @@ acoustic frequency at the zone centre — on diamond, `0.0001` where the project
 reported either way, because it is the honest measure of how well the force constants respect
 translational invariance and projecting hides it.
 
+Between the commensurate wavevectors each force constant is taken at the nearest image of its pair, and
+shared equally among images at the same distance, so the interpolation does not depend on which cell
+an atom is listed in. Open-shell and smeared supercells go through the perturbation solver below, and
+give its answer at every commensurate `q`.
+
 PM7's converged zone-centre optical mode for diamond is **1238 cm⁻¹**, triply degenerate, 7 % below
 the measured Raman line at 1332. A 2×2×2 supercell gives 1318, which looks like much better
 agreement and is under-converged — the near-match is a coincidence of that supercell, not a result.
 
-`analytic_hessian` on a periodic cell gives the `q = 0` force constants directly, on a k mesh as
-well as at Γ. Through v0.2.1 it refused a k mesh and pointed at a supercell or `numerical_hessian`.
-That refusal was not wrong about the physics — a phonon at wavevector `q` does couple `k` with
-`k + q` — but that is exactly what `dynamical_matrix_dfpt` solves, and at `q = 0` its force
-constants **are** the k-point zone-centre Hessian, so refusing was refusing to make one call. It
-delegates now.
-
-The delegation also covers an **unrestricted Γ cell**, which `analytic_hessian_periodic` refuses for
-want of an unrestricted CPHF: the perturbation solver has carried a band set per spin since the UHF
-field response landed, so a Γ mesh is not a special case for it but the ordinary path with one k
-point. An open-shell CH₂ chain comes back as a `9×9` symmetric to `0.00e+00`.
-
-The imaginary part is **checked** to vanish rather than dropped. At `q = 0` every Bloch phase is 1,
-so a non-zero imaginary part would be a defect in the construction, and this is the one place it
-could hide.
+`analytic_hessian` on a periodic cell gives the `q = 0` force constants directly. A closed shell at Γ
+has its own route; on a k mesh, for an open shell and with smearing it is
+`dynamical_matrix_dfpt` at `q = 0`, whose force constants are the zone-centre Hessian. The imaginary
+part is checked to vanish there rather than dropped.
 
 ## Perturbation theory: phonons at arbitrary `q`, with no supercell
 
@@ -259,52 +246,72 @@ out = native.dfpt(numbers, positions, cell, [[0.3, -0.15, 0.42]], kpoints=(4, 4,
 
 It takes **restricted and unrestricted** cells. The unrestricted path carries a band set and a
 response density per spin: Coulomb couples each channel to the total density, exchange only to its
-own.
+own. All five methods, 1-D to 3-D, charged cells, d orbitals, Sparkles, the post-SCF corrections and the
+smooth dispersion are covered, and `q` may lie outside the first zone: `D(q + G) = D(q)`.
 
-### Metals need smearing, and that is the gate
+### Metals need smearing
 
-A partially occupied band is the *normal* state of a metal treated this way and is not by itself a
-reason to stop. What makes the response ill-defined is a band crossing `E_F` with **no smearing**:
-each pair contributes `Δf/Δε`, which is a `0/0` for a step occupation, and the answer would be
-decided by which pairs happened to fall inside the `1e-8` denominator floor rather than by the
-physics. A smeared occupation makes it finite, because `Δf` then goes to zero with `Δε` at a rate
-the smearing function fixes.
+A partially occupied band is the *normal* state of a metal and no reason to stop. What makes the
+response ill-defined is a band crossing `E_F` with **no smearing**: each pair contributes `Δf/Δε`,
+which is a `0/0` for a step occupation. A smeared occupation has the limit `f′(ε)`, and that is what a
+degenerate pair contributes.
 
-So the refusal is on **gaplessness without smearing**, and it names the highest occupied level, the
-lowest empty one and `E_F` when it fires. bcc Li at a 0.3 eV Fermi–Dirac width converges to residual
-`1.6e-11` with `D(q)` Hermitian to `1.4e-17`. Through v0.2.1 the gate was on *any* fractional
-occupation, which turned away every smeared metal — including the ones where smearing is exactly
-what makes the response well defined.
+So the refusal is on gaplessness without smearing, and it names the highest occupied level, the lowest
+empty one and `E_F`.
 
-**The `q = 0` Fermi-level shift is still missing, and from 0.2.3 that case is refused rather than
-answered.** A uniform perturbation of a metal moves `E_F`, and the intraband term that goes with
-holding the electron count fixed (de Gironcoli, *Phys. Rev. B* **51**, 6773 (1995)) is not included.
-At `q ≠ 0` it vanishes by symmetry — the perturbation has no uniform component to shift the chemical
-potential with — so the wavevectors a dispersion is made of are complete and the zone centre of a
-metal was not.
+At `q = 0` a displacement moves the Fermi level of a metal, and the term that keeps the number of
+electrons fixed (de Gironcoli, *Phys. Rev. B* **51**, 6773 (1995)) is included, for each spin on its own
+when the multiplicity is fixed. The zone centre is checked against finite differences of the forces and
+other wavevectors against displaced supercells, in `python/tests/test_v1_crystals.py`. Through 0.2.4 a
+metal was refused at the zone centre, and elsewhere the degenerate pairs were left out of its response.
 
-Through 0.2.2 that incompleteness was documented and otherwise silent: `phonons`, `born_charges`
-and `static_dielectric` all reach the zone centre, and an incomplete response there returns numbers
-that look exactly like complete ones. It is now an error, on a test of the **occupations** rather
-than of the entropy, because a Methfessel–Paxton entropy can pass through zero with the occupations
-still fractional.
+A static uniform field is another matter: a metal screens it completely. **Born charges, `ε^∞`, `ε⁰`,
+the LO–TO term and infrared intensities of a partially occupied cell do not exist, and are refused.** A
+smearing that leaves the occupations integral — a width applied to a cell that has a gap — changes
+nothing and is admitted.
 
-**A smearing that leaves the occupations integral is admitted, which is the ordinary case.** A width
-applied to a gapped cell — to escape a symmetry-broken solution, or because the SCF's own ladder
-chose one — changes the path and not the answer. The two populations are far apart, measured on PM7
-ZnS, whose gap depends strongly on the mesh:
+Some cells have a gap only by giving up the symmetry of the lattice. The cubic solution of PM7's zinc blende ZnS is
+gapless, and without smearing the SCF goes to a lower one that is not cubic, with a gap of 3.7 eV at 3×3×3, 2.9 at
+4×4×4 and 2.0 at 6×6×6. Its stress is not isotropic, and its triply degenerate mode splits and turns
+imaginary. MgO, CaO and CaF₂ behave alike. Check the gap and the degeneracies before reading a spectrum.
 
-| mesh | width | gap | entropy | worst departure from an integer |
-|---|---|---|---|---|
-| 3×3×3 | 0.10 eV | 0.000 eV | −7.1e-3 | **0.333** — refused |
-| 4×4×4 | 0.05 eV | 0.000 eV | −1.5e-3 | **0.334** — refused |
-| 4×4×4 | 0.10 eV | 2.575 eV | −2.6e-7 | 5.7e-6 — admitted |
-| 5×5×5 | 0.05 eV | 2.242 eV | −6.3e-12 | ~1e-11 — admitted |
-| 4×4×4 | 0.02 eV | 2.915 eV | −5.9e-18 | ~1e-17 — admitted |
+With a smearing the same cell keeps its symmetry, and its free energy is then above the energy without one:
+0.08 eV for ZnS at 3×3×3, and 0.1 to 0.8 eV for MgO, CaO, AlP and ZnSe on such coarse meshes. `pm7-rs` does not
+return the lower solution there, since the degeneracies are what a smearing is used to keep, but it prints a line when
+it sees one with a gap. A distorted cell can end in either: two diamond cells 0.004 Å apart differ by 0.3 eV with a smearing
+of 0.1 eV at 2×2×2. Use no smearing for an insulator, or a finer mesh.
 
-A third of a state against `5.7e-6`: the threshold sits in nearly five orders of magnitude of empty
-space. The refusal names all three ways forward — any `q ≠ 0`, a finer mesh that opens a gap a
-coarse one missed, or a narrower width on a cell that does have a gap. See [scope.md](scope.md).
+### Which solution is reported
+
+- **Without smearing** the SCF starts from the atomic guess, from the density of the Γ point and from those of wide
+  smearings. The lowest result is then followed down directly, as a function of the orbitals, from a density with no
+  symmetry at all, and what is more than 1 meV lower is taken. So a cell that is exactly symmetric and one that is a little distorted end in the same solution, and
+  a run that the iteration cannot finish is finished this way. The iteration has to confirm the result to `p_tol`.
+- **An open shell with smearing** that is no metal, such as a radical in a box, starts from the same densities and from
+  that of whole occupations.
+- **A metal with smearing**, of either spin, keeps the solution that the guess leads to, which has the symmetry of the
+  lattice. Lower ones that gave it up exist: 0.4 eV lower for aluminium at 3×3×3. There are many, and which one a run
+  would find changes with the last digit of a coordinate. A run from the guess that does not end, or that lost the
+  symmetry on the way, goes on by longer steps in the direction it was moving, and then from wider smearings, and the
+  first solution with the symmetry is taken. Only if none is found, the lowest of all starts is reported, whatever
+  its symmetry. If the smearing is narrower than 0.2 eV, the solution that a run with 0.2 eV leads to is compared as
+  well, and the lower of the two is kept. A closed shell without any level between 1 % and 99 % full may be a
+  semiconductor whose bands were filled in the wrong order. It is compared with the solution that the Γ point leads to, too, if that has the symmetry.
+
+A metal has several solutions with the symmetry of the lattice too, some meV apart, and each exists over a range of
+geometries. Where the one that the guess leads to ends, the energy steps to the next: by 1 meV for aluminium
+(4×4×4, 0.2 eV) at a lattice constant of 3.688 Å, and by more on coarser meshes or with a narrower smearing. Close to such an end the
+run is ten to thirty times as long. A wider smearing or a finer mesh moves the steps apart and makes them smaller.
+
+**Known limits, for transition metals above all.** Fcc nickel at 4×4×4 with 0.1 eV ends in a solution without the cubic
+symmetry at a = 3.52 and 3.626 Å, and fcc osmium at 3.95 Å, because no start converges to one that has it. At 3.52 Å and 3×3×3 nickel ends
+in different solutions, up to 2.6 eV apart, for widths of 0.02 to 0.05 eV. The stress shows it: its three diagonal elements differ in a cubic
+cell. Compare a few widths and meshes before you trust an energy difference, and prefer a width of 0.2 eV or more for a coarse mesh.
+
+The lowest solution found is not always the lowest there is. When two geometries have to be on one surface, start the
+second from the density of the first (`Pm7Options::initial_density` in Rust), or use a finer mesh, where the solutions move together. Direct
+minimization needs whole occupations. A smeared run that does not converge is not finished by it: use a wider smearing,
+or a larger `max_scf`.
 
 ### What it still refuses
 
@@ -319,34 +326,33 @@ check is what caught the exchange response building its `F(T)` and `F(−T)` blo
 v0.2.0 until v0.2.1.
 
 **The threshold is `1e-6`, and it was calibrated rather than chosen.** The residual asymmetry is set
-by how well the eigenvectors are determined, and inside a near-degenerate manifold that is poorly:
-NaCl's levels are degenerate to `1.4e-14` eV and its `D(q)` is asymmetric at `3.5e-19`, while MgO's
-are split by `9.5e-10` eV and its `D(q)` is asymmetric at `7e-11` — nine orders of magnitude, same
-code. A cubic CsPbI₃ went past the old `1e-8` outright with a response converged to `1e-10` and a
+by how well the eigenvectors are determined, and inside a near-degenerate manifold that is poorly. A
+cubic CsPbI₃ went past the old `1e-8` outright with a response converged to `1e-10` and a
 value stable to three figures across four decades of SCF tolerance, which is a conditioning limit
-and not a defect. `tests/dfpt_hermiticity.rs` pins both ends, with the well-conditioned case at
+and not a defect. `tests/dfpt_hermiticity.rs` holds the well-conditioned case to
 `1e-12` — far tighter than the threshold, because that is where a real error would show.
 `DfptResult::hermiticity` reports the measured value, so a run sitting close to the line is visible
 rather than merely allowed.
 
 ### The long-range monopole term can be switched off, so its effect is a number
 
-`DfptOptions::long_range` is `Auto` (carry it wherever there is a lattice to sum over — what v0.2.1
-did with no way to say otherwise), `Require` (a cell whose periodic mode has no lattice sum is an
+`DfptOptions::long_range` is `Auto` (carry it wherever there is a lattice to sum over), `Require` (a cell whose periodic mode has no lattice sum is an
 error rather than a quiet difference in what was computed), or `Off`.
 
 The switch is **all three sites or none** — the fixed-charge second derivative, the bare
 perturbation's per-atom channel, and the `∂q_A(q)` shift in the coupled-perturbed kernel — because
 leaving it out of any one alone would let the skeleton carry a term the response could not screen.
 The point of `Off` is that it makes the term's effect measurable instead of arguable: on LiF at
-`q = (¼, 0, 0)` the lowest mode moves from **−50.3 to 74.7 cm⁻¹** with it off.
+`q = (¼, 0, 0)` on a 4×4×4 mesh the lowest mode moves from **100.9 to 76.9 cm⁻¹** with it off, and the
+highest from 612 to 469.
 
 `DfptOptions::keep_response` retains the first-order densities in `DfptResult::response`, moved
 rather than cloned. Off by default: it is `3N × n_k × 2·nao²` floats, the largest array the
 calculation touches, and the force constants never need it kept.
 
 Born effective charges, `α`, `ε^∞`, `ε⁰` and LO–TO come from the same solver with a homogeneous
-field as the perturbation; see [properties.md](properties.md).
+field as the perturbation, and the infrared intensities of the zone-centre modes from the Born
+charges; see [properties.md](properties.md).
 
 ## Polarization, and a field along a lattice vector
 
@@ -354,11 +360,12 @@ The dipole of a crystal is not a function of its density — moving the cell bou
 across it — so `Σ q r` is not the polarization and the Berry phase is.
 
 ```python
-out = native.berry_polarization(numbers, positions, cell, strings=16)
+out = native.berry_polarization(numbers, positions, cell, strings=16, kpoints=(3, 3, 3))
 out["polarization"], out["quantum"], out["phase"]
 ```
 
-`berry_polarization` returns the electronic and ionic halves, the raw phase, and the polarization
+`berry_polarization` returns the electronic and ionic halves, the raw phase (of the electrons, so a full band
+counts twice; `finite_field` counts it once), and the polarization
 **quantum** along each lattice vector. What it gives is defined *modulo* that quantum: a different
 branch of the logarithm puts the electrons in a different cell, which is an equally valid choice.
 Compare two polarizations by reducing their difference onto the nearest branch
@@ -392,11 +399,18 @@ the polarization as well as for the zone integral; `resolved` says which axes ha
 points a phase needs, because an axis that cannot carry one is reported unresolved rather than as
 zero.
 
+The polarization is the point charges' and the one-centre hybrid dipoles' together, the same dipole that
+the Born charges and the polarizability use. `field=` has MOPAC's operator, which leaves out the p–d part
+([theory.md](theory.md), C-2), so for elements with d orbitals the two treatments differ.
+
+**Units.** The field is a physical field in atomic units: a positive component pushes electrons towards
+`−x`. `Pm7Options::field` and `field=` carry MOPAC's opposite sign.
+
 **What validates it is not the derivation.** The coupling `λ_α = (𝓔·a_α) J / 4π`, and the
 Hermitization `M + M†` rather than half of it, are choices that fail silently — a wrong factor of
 two, a missing `J` or a flipped sign all give a converged calculation and a plausible
 polarizability. `tests/pbc_finite_field.rs` takes `α = Ω ∂P/∂𝓔` by finite differences and compares
-it against the CPHF polarizability: `α_xx = 0.146830` against `0.145913`, a **ratio of 1.0063** on
+it against the CPHF polarizability: `α_xx = 3.99546` Bohr³ against `3.97050`, a **ratio of 1.0063** on
 two formalisms that share only the SCF. Half that ratio would be the Hermitization. The polarization
 is exactly antisymmetric in the sign of the field (`±2.0146e-8`), which no factor error would
 produce by accident.
@@ -448,13 +462,8 @@ mechanism, and the one-line repair that would remove it at the cost of changing 
    if it does, something is wrong rather than unconverged.
 5. **Charged cells** — compare `makov_payne_ev` against the energy you care about, and if it is not
    small, use a bigger cell.
-6. **The mesh, again, if you are computing phonons at a general `q`.** DFPT frees you from the
-   *supercell*, not from the k mesh: the response couples `k` with `k + q`, so the ground-state
-   sampling still decides which wavevectors mean anything, and away from the high-symmetry points an
-   under-sampled acoustic branch comes back **imaginary** — which reads as a structural instability
-   and is not one. On Zn(CN)₂ the softest wavevector on a Γ–X–M–Γ–R–X path gives −72.6, −37.4 and
-   −22.6 cm⁻¹ at 2×2×2, 3×3×3 and 4×4×4, halving each time, while Γ stays at −0.00 and every zone
-   point stays stable. Refine and watch the dip shrink before concluding anything from it.
+6. **The mesh, again, if you are computing phonons.** DFPT frees you from the *supercell*, not from the k mesh:
+   the ground state and its response are sampled on it at every `q`. Refine it until the frequencies settle.
 
 ## Two examples worth running
 
@@ -464,5 +473,4 @@ mechanism, and the one-line repair that would remove it at the cost of changing 
   a property no unit test in this repository asserts and one that fails loudly when a two-centre
   rotation, a lattice sum or an image list is wrong in a way no energy comparison notices.
 * `examples/zncn2_phonon_bands.py` — a full dispersion along Γ–X–M–Γ–R–X by DFPT, over a
-  variable-cell relaxation, with the broken-axis plot a spectrum spanning two decades needs. It is
-  also where the mesh caveat above was found.
+  variable-cell relaxation, with the broken-axis plot a spectrum spanning two decades needs.

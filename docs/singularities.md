@@ -84,9 +84,10 @@ hydrogen bond — a 15× inflation. This is reachable geometry, not a pathologic
 mechanism behind the note that a symmetric water crystal "sat exactly on a point where the analytic
 gradient diverges".
 
-**And below `1e-6` the energy jumps by 0.26 kcal/mol.** That is MOPAC's `dihed` degenerate branch:
-`yxdist ≤ 1e-6` switches to a different formula (`go to 10` in the Fortran). An unannounced
-discontinuity in the potential energy surface, present in MOPAC and reproduced here for fidelity.
+**And below `1e-6` the energy jumps by 0.26 kcal/mol.** That is the degenerate branch of MOPAC's `dang`: with the hydrogen
+closer than `1e-6` Å to the axis, the angle is set to zero. An unannounced
+discontinuity in the potential energy surface, present in MOPAC and reproduced here for fidelity. (`dihed` has a branch of its own, for an
+axis along z. It only turns the frame, and makes no step.)
 
 **Neither is removable by expansion.** A Taylor series cannot assign a value to a rotation angle
 about an axis the atom is sitting on; every value is equally valid, and the energy really does have
@@ -100,10 +101,25 @@ Then `w·∂τ/∂x ~ ρ/ρ₀²` is bounded and tends to zero, the second deriv
 from the axis (`ρ ≫ ρ₀`) the change is `O(ρ₀²/ρ²)` — nothing. With `ρ₀ ≈ 0.05 Å` it acts only within
 about 3° of the axis, a region where the current model is meaningless anyway.
 
-That is a **model change**, so it is documented here rather than applied. It is not wired to an
-option yet.
+That is a **model change**, so it is documented here rather than applied.
 
 ## Removable — fixed exactly
+
+### The EH+ dihedral at 0° and 180°
+
+MOPAC takes the dihedral from `acos(cos τ)`. Its second derivative there is `0 × ∞` with nothing correlated to cancel it: a
+planar `>N−H···X` sits at `cos τ = −1` to the last bit, and the Hessian got elements of 10⁵ to 10⁷ eV/Å², which
+changed when the molecule was turned. The gradient was right.
+
+**Fix:** `atan2(sin τ, cos τ)`, which is smooth at both ends (`dihed_g` in `src/hbond.rs`).
+
+### The EH+ dihedral about an axis along z
+
+MOPAC turns the axis of a dihedral into the x axis by two rotations, and the first of them, about z, has no angle for an axis along z.
+The value is right there, but a derivative taken through the formula lost what moves the axis away from z: up to
+2.5 kcal/mol/Å in the forces of a hydrogen bond with its C=O, N–C or O–H bond along z, before 1.0.0.
+
+**Fix:** the derivatives come from the cross products `b₁ × b₂` and `b₂ × b₃`, which need no frame.
 
 ### The zero wavevector of a phased Ewald sum
 
@@ -143,8 +159,9 @@ special case is a valid rotation); the forward-mode derivative collapses to the 
 loses the perpendicular component.
 
 **Handled, not removed.** `rotfix` takes such a pair's derivatives by central finite differences of
-the f64 integrals, inside a window of about 0.8° around each singular axis — exact to about `1e-6`
-relative, well under the SCF's own convergence noise, and rare enough to cost nothing.
+the f64 integrals, inside a window of about 0.8° around each singular axis — first derivatives are exact to about `1e-6`
+relative, and second ones to some 3e-7 Hartree/Bohr² for H₂, the worst case. Rare enough to cost nothing. The values take the
+special case only for a bond exactly on the axis: next to it, down to a tilt of 1e-9, they are those of the true direction.
 
 The exact fix exists: the integrals are tensors, so one can evaluate at `R d` for a fixed rotation
 `R` that moves the bond off the singular axis and transform back with the s/p/d Wigner matrices of
@@ -158,12 +175,20 @@ both paths; guarding only `+x`, as v0.1.2 did, cost 0.33 eV/Bohr on a `−x`-ali
 | Where | What | Consequence |
 |---|---|---|
 | EH+ torsion at a collinear `R–X···H` | dihedral undefined on the axis | **Gradient diverges as `1/ρ`** |
-| `dihed`'s degenerate branch | MOPAC switches formula at `yxdist ≤ 1e-6` | 0.26 kcal/mol jump in the energy |
+| The same torsion for a linear acceptor `R'–R–X` (CO₂, N₂O, an isocyanate) | the dihedral has no reference plane | **Energy jumps**, 2 kcal/mol for CO₂···HOH bent by 0.001°, and the gradient diverges. This is at the *equilibrium* geometry |
+| `dang`'s degenerate branch | MOPAC sets the angle to zero for a hydrogen within `1e-6` Å of the `R–X` axis | 0.26 kcal/mol jump in the energy |
 | EH+ angle term, `cos(shift − θ)`, `shift ∉ πZ` | `θ` has a cone point at collinear | Gradient bounded, direction-discontinuous |
-| EH+ `max(angle2_cos, angle2_cos_2)` | branch switch | Gradient kink where the branches cross |
+| EH+ `max(angle2_cos, angle2_cos_2)` | branch switch | Gradient kink where the branches cross; their mean on the crossing |
 | EH+ `\|cos τ\|` on the acceptor torsion | absolute value | Gradient kink at `τ = ±π/2` |
+| EH+ `max` over the two sides of the donor or acceptor plane, and `\|τ\|` of an NR₃ nitrogen | a planar nitrogen or oxygen sits exactly on the change of branch | The slope out of the plane differs between the two sides. On the plane the derivatives are the mean of the two, which is what a central difference gives: no force out of the plane, and the same Hessian in every orientation |
+| The reference atoms of an N or O, chosen by their distance: the farthest from the hydrogen, and for NR₄ the three farthest | which ones changes where two are equally far, as in NH₄⁺ or a symmetric chain of water | Where both choices give the same energy, the derivatives are the mean over them, so they keep the symmetry and do not depend on the order of the atoms. Otherwise the energy jumps where the choice changes, by 0.7 kcal/mol in a measured case (methylamine and water), as in MOPAC |
+| EH+ at 7 Å between the heavy atoms | the correction has a cutoff there and no taper | Energy jumps by up to some 0.4 kcal/mol for O and N, as in MOPAC |
+| EH+ of a C=O acceptor where the hydrogen is as near to the C as to the O | the torsion factor is set to zero on the side of the C | Energy jumps by 1.5 kcal/mol in a measured case (formaldehyde and water), as in MOPAC |
+| Si–O–H damping at Si–O = 1.70 Å and O–H = 1.00 Å | `max(0, …)` in the exponent | Gradient jumps by up to some 130 kcal/mol/Å, at ordinary bond lengths |
+| Si–O–H angle term at 180° | `θ` has a cone point at collinear | Gradient bounded, direction-discontinuous; the Hessian grows as `1/tilt` |
 | Hydrogen-bond topology perception | the *set* of terms changes with geometry | Piecewise-smooth surface; derivatives taken at fixed topology |
-| Feathering onto the point charge | `C¹` at 7 Å by construction | Second derivative continuous but not smooth |
+| Feathering onto the point charge | `C¹` at 7 Å by construction | Gradient continuous; the second derivative jumps (NaCl: 0.00107 → 0.00057 Hartree/Bohr² across 7 Å) |
+| Overlap of orbitals with different exponents, at `\|ζ_a − ζ_b\| r/2` = 0.5, 1, 2, 3 | MOPAC's truncated series change their length there | Energy jumps by up to some 0.002 kcal/mol at an ordinary bond length (HBr at 1.0777 Å). It shows in finite differences of the energy, not in the analytic gradient |
 
 For the angle terms the implementation still does better than the naive route: `bangle_sin_g`
 computes `sin θ` from `|r_ji × r_jk|` rather than from `√(1 − cos²θ)`. Both are the same number away
@@ -175,10 +200,14 @@ an optimizer than catastrophic cancellation.
 ## What this means in practice
 
 * An optimizer or MD run that walks onto the EH+ torsion axis will see forces inflated by one to
-  four orders of magnitude, and a small energy discontinuity if it gets within `1e-6`. The forces
+  four orders of magnitude, and a small energy discontinuity if it gets within `1e-6` Å. The forces
   are *correct for PM7*. If this happens, the structure is telling you something about the model.
-* Symmetric hand-built geometries hit it; relaxed real structures generally do not, because the
-  divergent force pushes them off the axis.
+* Symmetric hand-built geometries hit the axis of `R–X···H`; relaxed ones generally do not, because the
+  divergent force pushes them off it.
+* **A linear acceptor is on its own axis when it is relaxed.** With CO₂, N₂O or an isocyanate accepting a
+  hydrogen bond, the energy depends on the direction of the smallest bend, by about 2 kcal/mol. Optimizations and
+  molecular dynamics of such systems may not settle, and a harmonic frequency there means little. MOPAC gives the
+  same energies.
 * If you suspect a new one: build the geometry, sweep towards it, and compare the analytic
   derivative with a central difference of the **energy**. The three signatures in the table above
   are distinct, and the test takes a few minutes to write.

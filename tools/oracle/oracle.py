@@ -449,8 +449,7 @@ def thresholds() -> dict[str, float]:
     | vibrational DIPT  | 5 dp         | 1 % relative       |
     | `<S^2>`           | 6 dp         | 1e-5               |
 
-    `docs/fidelity.md` records the one grandfathered exception: a heat-of-formation residual up to
-    about 0.36 kcal/mol for some four-coordinate, highly d-populated transition-metal compounds.
+    `docs/fidelity.md` accounts for the comparisons that miss them.
     """
     return {
         "hof_kcal": 1.0e-4,

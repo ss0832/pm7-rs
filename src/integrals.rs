@@ -74,13 +74,16 @@ pub fn rotation_to_x_g<S: Scalar>(vx: S, vy: S, vz: S) -> [[S; 3]; 3] {
     let mut qx = S::cst(0.0);
     let mut qy = vz;
     let mut qz = -vy;
-    let mut qw = vx + 1.0;
-    // Only the exact antipode (bond ∥ +x, `qw = 0`) is the degenerate 0/0; a threshold this
-    // tight keeps the f64 *value* on the smooth normal branch arbitrarily close to the axis
-    // (so the singular-pair FD fallback in `rotfix` sees a varying integral), while an exactly
-    // aligned bond still takes the special case.  The near-axis Dual derivative is never used:
-    // `rotfix::near_frame_singularity` (window ~1e-4) routes those pairs to the FD fallback.
-    if qw.val().abs() < 1.0e-13 {
+    // `1 + vx`, without the cancellation near the antipode that would leave the smallest tilts to rounding.
+    let mut qw = if vx.val() < -0.5 {
+        (vy * vy + vz * vz) / (-vx + 1.0)
+    } else {
+        vx + 1.0
+    };
+    // Only the exact antipode (bond ∥ +x) is the degenerate 0/0, where any half turn will do. The near-axis
+    // Dual derivative is never used: `rotfix::near_frame_singularity` (window ~1e-4) routes those pairs
+    // to the FD fallback.
+    if qw.val() == 0.0 {
         qx = S::cst(0.0);
         qy = S::cst(0.0);
         qz = S::cst(1.0);
@@ -181,6 +184,14 @@ pub fn pair_two_electron(ei: &Pm7Element, ej: &Pm7Element, xij: Vec3, r: f64) ->
     pair_two_electron_g(ei, ej, [xij.x * r, xij.y * r, xij.z * r])
 }
 
+/// Whether this pair on its own needs the MNDO/d kernel: a d shell on either atom, or helium,
+/// whose p shell MOPAC leaves out of the electron-core attraction (see
+/// [`crate::params::Pm7Parameters::uses_d_kernel`]).
+#[inline]
+pub(crate) fn uses_d_kernel_pair(ei: &Pm7Element, ej: &Pm7Element) -> bool {
+    ei.n_orb == 9 || ej.n_orb == 9 || ei.z == 2 || ej.z == 2
+}
+
 /// Generic driver: `dvec` is the interatomic displacement `R_j − R_i`. Seeding `dvec` with
 /// [`Dual`] variables yields the integral derivatives.
 pub fn pair_two_electron_g<S: Scalar>(
@@ -189,7 +200,7 @@ pub fn pair_two_electron_g<S: Scalar>(
     dvec: [S; 3],
 ) -> PairTwoElecG<S> {
     // Any d-bearing atom routes through the full MNDO/d two-center kernel.
-    if ei.n_orb == 9 || ej.n_orb == 9 {
+    if uses_d_kernel_pair(ei, ej) {
         return crate::mndod_twocenter::pair_two_electron_d_g(ei, ej, dvec);
     }
     let r = (dvec[0] * dvec[0] + dvec[1] * dvec[1] + dvec[2] * dvec[2]).sqrt();

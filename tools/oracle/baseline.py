@@ -884,10 +884,8 @@ COVERAGE: dict[str, tuple[list[str], int, int]] = {
     "tetrachloropalladate": (square_planar("Pd", "Cl", 2.31), -2, 1),
     "tetrachloroplatinate": (square_planar("Pt", "Cl", 2.32), -2, 1),
     "gold_chloride": (diatomic("Au", "Cl", 2.20), 0, 1),
-    # -- the actinide and lanthanide sparkles the parameter table carries.
+    # -- thorium, the one actinide the parameter table carries.
     "thorium_tetrafluoride": (tetrahedral("Th", "F", 2.14), 0, 1),
-    "californium_trifluoride": (trigonal_planar("Cf", "F", 2.16), 0, 1),
-    "nobelium_trifluoride": (trigonal_planar("No", "F", 2.18), 0, 1),
     # -- organometallics: a metal bonded to carbon, which is a different test from a metal bonded
     # to a halide. The carbonyls are d6 or d10 low spin, the metallocene is Fe(II) d6 low spin, and
     # every one of them is a closed shell whose spin state is not in doubt.
@@ -1024,6 +1022,9 @@ def parameterized_elements() -> set[str]:
         # The table carries a row per atomic number; an unparameterized one is all zeros. This is
         # the same test `Pm7Parameters::from_tables` applies when it decides to skip a row.
         if float(cells[zeta_at]) == 0.0 and float(cells[beta_at]) == 0.0:
+            continue
+        # MOPAC keeps two pseudo-elements in the slots of californium and nobelium.
+        if int(cells[z_at]) in (98, 102):
             continue
         symbol = _SYMBOLS.get(int(cells[z_at]))
         if symbol:

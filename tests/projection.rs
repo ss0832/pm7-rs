@@ -16,7 +16,7 @@
 //!    or the wrong mass weighting is not.
 //! 3. **The trace.** An algebraic identity of any orthonormal decomposition.
 
-use pm7_rs::constants::ANGSTROM_TO_BOHR;
+use pm7_rs::constants::{AMU_TO_ELECTRON_MASS, ANGSTROM_TO_BOHR};
 use pm7_rs::hessian::vibrational_analysis;
 use pm7_rs::math::Vec3;
 use pm7_rs::projection::{Projection, RigidSubspace};
@@ -82,12 +82,11 @@ fn moved(molecule: &Molecule, axis: Vec3, angle: f64, shift: Vec3) -> Molecule {
 /// with the normalized mass-weighted generator gives
 ///
 /// ```text
-/// lambda_rot(w) = a0^2 * (sum_A g_A . d_A_perp) / I_w
+/// lambda_rot(w) = (sum_A g_A . d_A_perp) / I_w
 /// ```
 ///
-/// with `d_A_perp = d_A - w (w . d_A)`, `I_w = sum_A m_A |w x d_A|^2`, `g` in eV/Bohr, `d` in Bohr
-/// and `I` in amu*Bohr^2 — landing in eV/(A^2*amu), the units the mass-weighted Hessian is
-/// diagonalized in (`src/hessian.rs`, the `a0_sq` factor).
+/// with `d_A_perp = d_A - w (w . d_A)`, `I_w = sum_A m_A |w x d_A|^2`, all in atomic units,
+/// the masses in electron masses.
 ///
 /// This shares nothing with `RigidSubspace` but the geometry.
 fn rotational_curvature_from_gradient(molecule: &Molecule, gradient: &[Vec3], axis: Vec3) -> f64 {
@@ -108,8 +107,7 @@ fn rotational_curvature_from_gradient(molecule: &Molecule, gradient: &[Vec3], ax
         numerator += g.dot(perp);
         moment += masses[atom.z as usize] * w.cross(d).norm2();
     }
-    let a0_sq = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
-    a0_sq * numerator / moment
+    numerator / (moment * AMU_TO_ELECTRON_MASS)
 }
 
 /// The test that catches a wrong rotation generator, and the reason the others can be trusted.
@@ -308,11 +306,12 @@ fn the_projection_conserves_the_trace() {
     let vib = vibrational_analysis(&molecule, &params, &options, 1.0e-3).unwrap();
     let removed = vib.removed.as_ref().unwrap();
 
-    // trace(H_mw) = sum_i H_ii * a0^2 / m_i, rebuilt here rather than taken from the module.
+    // trace(H_mw) = sum_i H_ii / m_i, rebuilt here rather than taken from the module.
     let masses = pm7_rs::data_tables::MASS;
-    let a0_sq = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
     let trace: f64 = (0..3 * molecule.atoms.len())
-        .map(|i| vib.hessian[(i, i)] * a0_sq / masses[molecule.atoms[i / 3].z as usize])
+        .map(|i| {
+            vib.hessian[(i, i)] / (masses[molecule.atoms[i / 3].z as usize] * AMU_TO_ELECTRON_MASS)
+        })
         .sum();
 
     let accounted: f64 =

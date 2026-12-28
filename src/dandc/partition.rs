@@ -14,8 +14,8 @@
 //!
 //! For a periodic cell the buffer is drawn from periodic images, so a subsystem is a finite
 //! cluster even though the system is not. Periodicity reaches the calculation through the buffer
-//! atoms and through the long-range monopole field, never through complex arithmetic — which is
-//! why divide and conquer works the same way at Γ and on a k mesh.
+//! atoms and through the long-range monopole field, never through complex arithmetic, and the buffer
+//! stands in for a k mesh.
 
 use crate::math::Vec3;
 use crate::system::Molecule;
@@ -41,6 +41,14 @@ impl Subsystem {
 
     pub fn is_empty(&self) -> bool {
         self.parent.is_empty()
+    }
+
+    /// The lattice translation from atom `i`'s cell to atom `j`'s: the pair `(i, j)` is the home
+    /// atom `parent[i]` with `parent[j]` of the cell at this translation.
+    #[inline]
+    pub fn relative(&self, i: usize, j: usize) -> [i32; 3] {
+        let (ti, tj) = (self.translation[i], self.translation[j]);
+        [tj[0] - ti[0], tj[1] - ti[1], tj[2] - ti[2]]
     }
 
     /// Dixon–Merz partition weight for a subsystem atom pair: 1 when both are core, ½ when one is,
@@ -97,7 +105,7 @@ pub fn partition(molecule: &Molecule, core_size: usize, buffer: f64) -> Partitio
     // exists to remove.
     let images: Vec<[i32; 3]> = match molecule.cell {
         None => vec![[0, 0, 0]],
-        Some(c) => c.image_indices(buffer, 0.0),
+        Some(c) => c.image_indices(buffer, crate::pbc::images::cell_diameter(&c)),
     };
     let shells: Vec<(([i32; 3], Vec<Vec3>), crate::spatial::Grid)> = images
         .iter()

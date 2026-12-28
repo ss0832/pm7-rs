@@ -1,12 +1,13 @@
 [package]
 name = "pm7-rs"
-version = "0.2.4"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.82"
 license = "GPL-3.0-or-later"
 authors = ["ss0832"]
 description = "Rust-native PM7 semiempirical NDDO method with periodic boundary conditions (Gamma/k-point, analytic gradient, stress, and phonons), divide-and-conquer linear scaling, MOPAC-derived parameter tables, and Rust, Python-native, and ASE APIs."
 readme = "README.md"
+repository = "https://github.com/ss0832/pm7-rs"
 documentation = "https://docs.rs/pm7-rs"
 keywords = ["chemistry", "quantum-chemistry", "semiempirical", "pm7", "mopac"]
 categories = ["science", "simulation"]
@@ -62,6 +63,10 @@ codegen-units = 4
 faer = { version = "0.24", default-features = false, features = ["std", "linalg", "rayon"] }
 rayon = "1.10"
 pyo3 = { version = "0.23.5", optional = true, features = ["extension-module", "abi3-py310"] }
+
+[lints.rust]
+# Set by `cargo kani`, which checks the `proofs` modules.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [features]
 default = []

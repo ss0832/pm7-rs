@@ -19,15 +19,24 @@
 use crate::basis::Basis;
 use crate::linalg::Matrix;
 
+/// A lattice translation, in units of the lattice vectors; `[0, 0, 0]` for a molecule.
+pub type Translation = [i32; 3];
+
+const HOME: Translation = [0, 0, 0];
+
 /// A symmetric density matrix, stored as `na × nb` blocks for the atom pairs that carry weight.
+///
+/// For a periodic parent a pair is an atom of the home cell and an atom of the cell at some
+/// translation `T`, because `P(A, B; T)` decays with the distance between the two: a carbon and its
+/// own image two cells away are not one pair with the carbon and itself.
 #[derive(Clone, Debug, Default)]
 pub struct SparseDensity {
     /// Number of atoms.
     n_atoms: usize,
     /// `row_start[a] .. row_start[a + 1]` indexes `columns` and `offsets` for row atom `a`.
     row_start: Vec<usize>,
-    /// Column atom of each stored block, ascending within a row.
-    columns: Vec<usize>,
+    /// Column atom and its translation for each stored block, ascending within a row.
+    columns: Vec<(usize, Translation)>,
     /// Where each block starts in `data`.
     offsets: Vec<usize>,
     /// Row-major `na × nb` blocks, concatenated.
@@ -68,12 +77,12 @@ impl BlockView<'_> {
 }
 
 impl SparseDensity {
-    /// Allocate the pattern: for each row atom, the sorted list of column atoms it stores.
+    /// Allocate the pattern: for each row atom, the list of `(column atom, translation)` it stores.
     ///
     /// The pattern is fixed for the life of the density. That is deliberate — it is decided once
     /// by the partitioning and then reused every SCF iteration, so no iteration pays for
     /// allocation or for discovering which pairs exist.
-    pub fn with_pattern(norb: &[usize], neighbours: &[Vec<usize>]) -> Self {
+    pub fn with_pattern(norb: &[usize], neighbours: &[Vec<(usize, Translation)>]) -> Self {
         let n_atoms = norb.len();
         let mut row_start = Vec::with_capacity(n_atoms + 1);
         let mut columns = Vec::new();
@@ -84,8 +93,8 @@ impl SparseDensity {
             let mut sorted = list.clone();
             sorted.sort_unstable();
             sorted.dedup();
-            for b in sorted {
-                columns.push(b);
+            for (b, t) in sorted {
+                columns.push((b, t));
                 offsets.push(total);
                 total += norb[a] * norb[b];
             }
@@ -116,11 +125,21 @@ impl SparseDensity {
         self.data.len()
     }
 
+    /// Every stored `(row atom, column atom, translation, block)`.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, usize, Translation, BlockView<'_>)> {
+        (0..self.n_atoms).flat_map(move |a| {
+            (self.row_start[a]..self.row_start[a + 1]).map(move |slot| {
+                let (b, t) = self.columns[slot];
+                (a, b, t, self.view(slot, b))
+            })
+        })
+    }
+
     /// Index of the `(a, b)` block in the pattern, for callers that need to carry a scalar per
     /// stored pair alongside the density — the partition-weight totals, for instance.
     #[inline]
-    pub fn pair_slot(&self, a: usize, b: usize) -> Option<usize> {
-        self.slot(a, b)
+    pub fn pair_slot(&self, a: usize, b: usize, t: Translation) -> Option<usize> {
+        self.slot(a, b, t)
     }
 
     /// Multiply each stored block by its own factor, indexed as [`Self::pair_slot`].
@@ -135,38 +154,48 @@ impl SparseDensity {
     }
 
     #[inline]
-    fn slot(&self, a: usize, b: usize) -> Option<usize> {
+    fn slot(&self, a: usize, b: usize, t: Translation) -> Option<usize> {
         let (lo, hi) = (self.row_start[a], self.row_start[a + 1]);
         self.columns[lo..hi]
-            .binary_search(&b)
+            .binary_search(&(b, t))
             .ok()
             .map(|index| lo + index)
     }
 
-    /// The `(a, b)` block, or an empty view when the pattern does not cover that pair.
     #[inline]
-    pub fn block(&self, a: usize, b: usize) -> BlockView<'_> {
-        match self.slot(a, b) {
-            None => BlockView::EMPTY,
-            Some(slot) => BlockView {
-                values: &self.data[self.offsets[slot]..self.offsets[slot + 1]],
-                cols: self.norb[b],
-            },
+    fn view(&self, slot: usize, b: usize) -> BlockView<'_> {
+        BlockView {
+            values: &self.data[self.offsets[slot]..self.offsets[slot + 1]],
+            cols: self.norb[b],
         }
     }
 
-    /// Mutable access to the `(a, b)` block, row-major, or `None` outside the pattern.
+    /// The `(a, b)` block inside the home cell, or an empty view when the pattern does not cover
+    /// that pair.
     #[inline]
-    pub fn block_mut(&mut self, a: usize, b: usize) -> Option<&mut [f64]> {
-        let slot = self.slot(a, b)?;
+    pub fn block(&self, a: usize, b: usize) -> BlockView<'_> {
+        self.block_at(a, b, HOME)
+    }
+
+    /// The block between home atom `a` and atom `b` of the cell at `t`.
+    #[inline]
+    pub fn block_at(&self, a: usize, b: usize, t: Translation) -> BlockView<'_> {
+        match self.slot(a, b, t) {
+            None => BlockView::EMPTY,
+            Some(slot) => self.view(slot, b),
+        }
+    }
+
+    /// Mutable access to one block, row-major, or `None` outside the pattern.
+    #[inline]
+    pub fn block_mut(&mut self, a: usize, b: usize, t: Translation) -> Option<&mut [f64]> {
+        let slot = self.slot(a, b, t)?;
         let (start, end) = (self.offsets[slot], self.offsets[slot + 1]);
         Some(&mut self.data[start..end])
     }
 
     pub fn clear(&mut self) {
-        for v in &mut self.data {
-            *v = 0.0;
-        }
+        self.data.fill(0.0);
     }
 
     /// `Σ_μ P_μμ` over the orbitals of atom `a` — its Mulliken population.
@@ -218,23 +247,21 @@ impl SparseDensity {
         }
     }
 
-    /// Accumulate `weight × block` into the `(a, b)` block, ignoring pairs outside the pattern.
+    /// Accumulate `weight × block` into the `(a, b; t)` block, ignoring pairs outside the pattern.
     ///
     /// Silently dropping out-of-pattern pairs is the intended behaviour: the pattern *is* the
     /// approximation, and a subsystem's density between two atoms that are not stored together is
     /// exactly what divide and conquer discards.
-    pub fn accumulate(&mut self, a: usize, b: usize, weight: f64, block: &[f64]) {
-        let cols = self.norb[b];
-        if let Some(target) = self.block_mut(a, b) {
+    pub fn accumulate(&mut self, a: usize, b: usize, t: Translation, weight: f64, block: &[f64]) {
+        if let Some(target) = self.block_mut(a, b, t) {
             debug_assert_eq!(target.len(), block.len());
             for (dst, src) in target.iter_mut().zip(block) {
                 *dst += weight * src;
             }
         }
-        let _ = cols;
     }
 
-    /// Materialize the dense matrix. **For tests and small systems only** — this is the `O(N²)`
+    /// Materialize the dense matrix of the home cell (every block at `T = 0`). **For tests and small systems only** — this is the `O(N²)`
     /// step the whole representation exists to avoid, and calling it in an SCF loop would undo
     /// the linear scaling.
     pub fn to_dense(&self, basis: &Basis) -> Matrix {
@@ -242,7 +269,10 @@ impl SparseDensity {
         for a in 0..self.n_atoms {
             let (lo, hi) = (self.row_start[a], self.row_start[a + 1]);
             for slot in lo..hi {
-                let b = self.columns[slot];
+                let (b, t) = self.columns[slot];
+                if t != HOME {
+                    continue;
+                }
                 let (oa, ob) = (basis.atom_offset[a], basis.atom_offset[b]);
                 let (na, nb) = (self.norb[a], self.norb[b]);
                 let values = &self.data[self.offsets[slot]..self.offsets[slot + 1]];
@@ -258,12 +288,15 @@ impl SparseDensity {
 
     /// Fill from a dense matrix, keeping only the pattern. The round trip
     /// `dense → sparse → dense` is the identity exactly when the pattern covers every
-    /// non-negligible pair, which is what `density_cutoff_keeps_what_matters` checks.
+    /// non-negligible pair, as `the_sparse_density_of_a_full_pattern_is_the_dense_one` checks.
     pub fn fill_from_dense(&mut self, basis: &Basis, dense: &Matrix) {
         for a in 0..self.n_atoms {
             let (lo, hi) = (self.row_start[a], self.row_start[a + 1]);
             for slot in lo..hi {
-                let b = self.columns[slot];
+                let (b, t) = self.columns[slot];
+                if t != HOME {
+                    continue;
+                }
                 let (oa, ob) = (basis.atom_offset[a], basis.atom_offset[b]);
                 let (na, nb) = (self.norb[a], self.norb[b]);
                 let (start, end) = (self.offsets[slot], self.offsets[slot + 1]);
@@ -285,7 +318,8 @@ mod tests {
     fn pattern() -> SparseDensity {
         // Three atoms: 0 and 1 share a subsystem, 1 and 2 share another, 0 and 2 do not meet.
         let norb = [4, 1, 4];
-        let neighbours = vec![vec![0, 1], vec![0, 1, 2], vec![1, 2]];
+        let home = |list: &[usize]| list.iter().map(|&b| (b, HOME)).collect();
+        let neighbours: Vec<Vec<_>> = vec![home(&[0, 1]), home(&[0, 1, 2]), home(&[1, 2])];
         SparseDensity::with_pattern(&norb, &neighbours)
     }
 
@@ -293,7 +327,7 @@ mod tests {
     fn a_block_round_trips_and_a_missing_pair_reads_as_zero() {
         let mut p = pattern();
         let block: Vec<f64> = (0..4).map(|i| i as f64).collect();
-        p.accumulate(0, 1, 2.0, &block);
+        p.accumulate(0, 1, HOME, 2.0, &block);
         let view = p.block(0, 1);
         for i in 0..4 {
             assert_eq!(view.get(i, 0), 2.0 * i as f64);
@@ -302,7 +336,7 @@ mod tests {
         assert_eq!(p.block(0, 2).values.len(), 0);
         // Accumulating into a pair outside the pattern is a no-op, not a panic: dropping it *is*
         // the divide-and-conquer approximation.
-        p.accumulate(0, 2, 1.0, &[1.0; 16]);
+        p.accumulate(0, 2, HOME, 1.0, &[1.0; 16]);
         assert!(p.block(0, 2).is_empty());
     }
 
@@ -313,8 +347,8 @@ mod tests {
         for i in 0..4 {
             d[i * 4 + i] = 1.5;
         }
-        p.accumulate(0, 0, 1.0, &d);
-        p.accumulate(1, 1, 1.0, &[0.5]);
+        p.accumulate(0, 0, HOME, 1.0, &d);
+        p.accumulate(1, 1, HOME, 1.0, &[0.5]);
         assert!((p.population(0) - 6.0).abs() < 1e-12);
         assert!((p.population(1) - 0.5).abs() < 1e-12);
         assert!((p.trace() - 6.5).abs() < 1e-12);
@@ -330,12 +364,24 @@ mod tests {
     }
 
     #[test]
+    fn an_atom_and_its_image_are_two_different_pairs() {
+        let mut p = SparseDensity::with_pattern(&[1], &[vec![(0, HOME), (0, [1, 0, 0])]]);
+        p.accumulate(0, 0, HOME, 1.0, &[2.0]);
+        p.accumulate(0, 0, [1, 0, 0], 1.0, &[0.25]);
+        assert_eq!(p.block(0, 0).get(0, 0), 2.0);
+        assert_eq!(p.block_at(0, 0, [1, 0, 0]).get(0, 0), 0.25);
+        assert!(p.block_at(0, 0, [-1, 0, 0]).is_empty());
+        assert_eq!(p.population(0), 2.0);
+        assert_eq!(p.iter().count(), 2);
+    }
+
+    #[test]
     fn scaling_a_pair_touches_only_that_block() {
         let mut p = pattern();
-        p.accumulate(0, 0, 1.0, &[2.0; 16]);
-        p.accumulate(1, 1, 1.0, &[3.0]);
+        p.accumulate(0, 0, HOME, 1.0, &[2.0; 16]);
+        p.accumulate(1, 1, HOME, 1.0, &[3.0]);
         let mut factors = vec![1.0; p.stored_pairs()];
-        factors[p.pair_slot(1, 1).unwrap()] = 0.5;
+        factors[p.pair_slot(1, 1, HOME).unwrap()] = 0.5;
         p.scale_pairs(&factors);
         assert_eq!(p.block(0, 0).get(2, 2), 2.0);
         assert_eq!(p.block(1, 1).get(0, 0), 1.5);

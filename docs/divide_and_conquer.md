@@ -7,8 +7,8 @@ doubling the system doubles the *number* of subsystems and leaves each one's cos
 
 ```python
 from pm7_rs import native
-out = native.divide_and_conquer(numbers, positions, buffer=8.0, core_size=12)
-out["energy_ev"], out["forces_ev_per_angstrom"], out["subsystems"]
+out = native.divide_and_conquer(numbers, positions, buffer=15.0, core_size=12)   # Bohr
+out["energy_hartree"], out["forces_hartree_per_bohr"], out["subsystems"]
 ```
 
 ```rust
@@ -17,16 +17,12 @@ let result = run_dandc(&molecule, &params, &options, &DandcOptions::default())?;
 let d = dandc_derivatives(&molecule, &params, &options, &result)?;
 ```
 
-From ASE, since 0.2.2: `PM7(dandc=True)`, or `PM7(dandc={"buffer": 10.0, "core_size": 16})` for the
-knobs. It supplies **energy and forces only**, and every other property is refused by name rather
+From ASE: `PM7(dandc=True)`, or `PM7(dandc={"buffer": 10.0, "core_size": 16})` for the
+knobs, the buffer in Å. It supplies **energy and forces only**, and every other property is refused by name rather
 than served from a quietly substituted exact SCF — someone who reached for this solver did so
 because the exact one is unaffordable at their size, and a silent substitution is indistinguishable
 from success. Measured against the exact result on a 24-atom water wire: energy within `9.1e-5` eV,
 forces within `1.9e-4` eV/Å.
-
-The keyword's history is worth keeping. The 0.2.0 changelog advertised it, it did not exist,
-`**kwargs` swallowed it, and the run quietly stayed exact; v0.2.1 made it an explicit `TypeError`;
-0.2.2 implements it.
 
 ## How it works
 
@@ -38,8 +34,8 @@ core's orbitals see a chemically complete environment.
 Two things hold the subsystems together, and they are what make this a method rather than a set of
 independent fragment calculations:
 
-* **One global Fermi level.** Every subsystem is filled according to the same `E_F`, found by
-  bisection on the total electron count. Filling each subsystem to its own aufbau count instead
+* **One global Fermi level** per spin. Every subsystem is filled according to the same `E_F`, found
+  by bisection on the electron count. Filling each subsystem to its own aufbau count instead
   would let charge pool in whichever fragment happened to have the lowest levels.
 * **The environment potential.** Every subsystem sees the monopole field of the atoms it does not
   contain, rebuilt from the current global charges each iteration. That is what carries
@@ -68,7 +64,8 @@ the buffer is discarding real integrals; above it, everything the buffer exclude
 that the environment field supplies exactly, and the only remaining error is the truncation of the
 density matrix itself.
 
-So: **do not use a buffer below 7 Å.** The default is 15 Bohr (7.9 Å), just past the cliff.
+So: **do not use a buffer below 7 Å.** The default is 15 Bohr (7.9 Å) in Rust and on the
+command lines and 8 Å in Python, just past the cliff.
 
 At a fixed buffer the error grows **linearly with the system**, because it is a per-boundary error
 and the number of boundaries grows with N. On alkanes at the default buffer it runs at about
@@ -144,26 +141,50 @@ of unity by construction and turns those pairs into an average of the estimates 
 
 ## Periodic systems
 
-The periodic path differs in one place: buffer atoms are drawn from periodic images. A subsystem is
-therefore a **finite cluster** even though the system is not, so no complex arithmetic is involved
-and Γ and k-mesh parents are handled identically — periodicity enters through the buffer atoms and
-through the Ewald far field.
+The periodic path draws buffer atoms from periodic images. A subsystem is therefore a **finite
+cluster** even though the system is not, so no complex arithmetic is involved, and the density is
+stored per lattice translation: the block between an atom and an image of its neighbour is not the
+block inside the cell. What comes out is the energy **per cell of the infinite crystal**, which is the
+limit of a fine k mesh and not the Γ point of the cell. A k mesh therefore has nothing to do here
+and is refused, and the buffer decides how far the density matrix reaches.
+
+Measured against the exact SCF, on water in a cubic box and on diamond:
+
+| system | buffer (Å) | divide and conquer (eV) | exact (eV) |
+|---|---|---|---|
+| H₂O, 10 Å box | 8 | −322.6794 | −322.6798 (4×4×4 mesh) |
+| diamond, two atoms | 8 | −246.0661 | −246.1343 (6×6×6 mesh) |
+
+A covalent crystal is the hard case, because its density matrix decays slowly. Through 0.2.4 the
+periodic energies were wrong by tens to thousands of electron-volts.
 
 The environment subtraction is pairwise over the cluster's actual images. Subtracting the lattice
 sum `M_AB` instead would remove every image of B rather than the one the cluster holds.
 
 ## Unrestricted
 
-UHF is supported on the same terms as RHF: each subsystem diagonalizes an α and a β Fock, and a
-**single global Fermi level** fills both channels. The Coulomb term sees the total density and the
-exchange sees the same spin, exactly as in the molecular code. `spin_density` comes back as a
-second `SparseDensity`.
+UHF is supported on the same terms as RHF: each subsystem diagonalizes an α and a β Fock, and each
+spin has its own global Fermi level (`fermi_ev`, `fermi_beta_ev`), which is what holds the requested
+multiplicity. The Coulomb term sees the total density and the exchange sees the same spin, exactly
+as in the molecular code. `spin_density` comes back as a second `SparseDensity`. Where one subsystem
+covers the molecule the energy is the exact UHF one. A forced-UHF singlet starts from spins that alternate
+from atom to atom, so it can reach a broken-symmetry solution.
+
+**The exact SCF does more to find the lowest solution**: it checks for a saddle when the gap is small, and
+minimizes the energy directly when the iteration stalls. Where a system has several SCF solutions —
+transition-metal clusters above all — the two can converge to different ones.
 
 ## What is not supported
 
 **Second derivatives.** A Hessian needs the coupled-perturbed response of the whole system, which
 does not decompose the way the density does; `analytic_hessian` is not routed through this path and
 `run_dandc` does not offer one.
+
+**Settings that would do nothing** are refused by name: a k mesh, smearing, an external field, the
+stability analysis (`stability_every` of the optimizer included), a starting density, DIIS, an SCF
+accelerator or level shift, and the exchange cutoff. The SCF tolerance and the iteration limit apply;
+from Rust they are those of `DandcOptions`, and the ones in `Pm7Options` are not read. An SCF that does
+not converge is an error.
 
 ## Choosing the parameters
 
@@ -172,4 +193,6 @@ does not decompose the way the density does; `analytic_hessian` is not routed th
 * `core_size` — the constant in the `O(N)`, not its exponent. Smaller cores mean more subsystems of
   smaller size; the total work has a shallow minimum.
 * `fermi_width_ev` — a little smearing keeps the occupation a continuous function of the subsystem
-  eigenvalues, which is what lets the bisection converge when a fragment has levels at `E_F`.
+  eigenvalues, which is what lets the bisection converge when a fragment has levels at `E_F`. Where
+  levels are that close, `free_energy_ev` (the energy plus the occupations' `−TS`) is the function the
+  forces differentiate, and it is what an optimization lowers.

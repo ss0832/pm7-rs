@@ -64,7 +64,42 @@ struct HBond {
     nrbondsa: usize,
     nrbondsb: usize,
     disabled: bool,
+    /// Other ways to fill the three reference slots of each side, where neighbours are equally far from the
+    /// hydrogen. Empty for most bonds.
+    equally_far: [Vec<[usize; 3]>; 2],
 }
+
+impl HBond {
+    /// The bond with every choice of its reference atoms that the geometry leaves open.
+    ///
+    /// The model orders the neighbours of a heavy atom by their distance from the hydrogen. Where two of them are
+    /// equally far, as in ammonia or on either side of the N–H of pyrrole, the energy is the same whichever comes first
+    /// and its slope is not. Its derivatives there are the mean over the choices, as at the other
+    /// corners of the model ([`ON_THE_BRANCH`]): it has the symmetry of the molecule, and does not depend on the
+    /// order of the atoms. A choice with another energy, that of two unlike atoms that happen to be equally far, is
+    /// not one: the energy jumps there, and the derivatives are those of the energy reported.
+    fn choices(&self, coords: &[Vec3], nat: &[u8]) -> Vec<HBond> {
+        let mut all = vec![self.clone()];
+        for (side, others) in self.equally_far.iter().enumerate() {
+            for given in all.clone() {
+                for refs in others {
+                    let mut other = given.clone();
+                    let base = 4 * side + 1;
+                    other.s[base..base + 3].copy_from_slice(refs);
+                    all.push(other);
+                }
+            }
+        }
+        if all.len() > 1 {
+            let energy = eh_plus(coords, self, nat);
+            all.retain(|hb| (eh_plus(coords, hb, nat) - energy).abs() < SAME_ENERGY_KCAL);
+        }
+        all
+    }
+}
+
+/// The largest difference in energy, kcal/mol, that rounding makes between two equal choices of reference atoms.
+const SAME_ENERGY_KCAL: f64 = 1.0e-7;
 
 // ---------------------------------------------------------------------------
 // Geometry primitives (literal ports; coordinates in Ångström, 0-based indices)
@@ -131,11 +166,12 @@ fn dihed(c: &[Vec3], i: usize, j: usize, k: usize, l: usize) -> f64 {
     };
     let ddd = 1.0 - cosa * cosa;
 
-    // Rotate KJ onto the z-axis. The `yxdist <= 1e-6` (or `ddd <= 0`) case is MOPAC's
-    // degenerate branch (`go to 10`): keep the raw components with sinth = 0.
+    // Rotate KJ onto the z-axis. MOPAC leaves the rotation out for `yxdist <= 1e-6` as well (`go to 10`), which
+    // moves the ends off the axis by the tilt that it neglects: with one of them on the axis, that decides
+    // whether it is on it, and with it a jump in the energy.
     let (xi2, xl2, yi2, yl2, costh, sinth);
     let yxdist = if ddd > 0.0 { dist * ddd.sqrt() } else { 0.0 };
-    if ddd > 0.0 && yxdist > 1.0e-6 {
+    if ddd > 0.0 && yxdist > 0.0 {
         let cosph = yj1 / yxdist;
         let sinph = xj1 / yxdist;
         xi2 = xi1 * cosph - yi1 * sinph;
@@ -382,20 +418,22 @@ fn build_hbonds(coords: &[Vec3], nat: &[u8]) -> Vec<HBond> {
                 nrbondsa,
                 nrbondsb,
                 disabled: true,
+                equally_far: Default::default(),
             });
             continue;
         }
 
         // hbs1: reference atoms for slot1 (fill slots 2,3,4).
-        assign_refs(coords, nat, &na, a1, h, &mut s, 1);
+        let of_a = assign_refs(coords, nat, &na, a1, h, &mut s, 1);
         // hbs2: reference atoms for slot5 (fill slots 6,7,8).
-        assign_refs(coords, nat, &nb, a5, h, &mut s, 5);
+        let of_b = assign_refs(coords, nat, &nb, a5, h, &mut s, 5);
 
         hbonds.push(HBond {
             s,
             nrbondsa,
             nrbondsb,
             disabled: false,
+            equally_far: [of_a, of_b],
         });
     }
     hbonds
@@ -435,7 +473,8 @@ fn neighbours_capped(coords: &[Vec3], nat: &[u8], atom: usize, grid: &CellGrid) 
 
 /// Fill the three reference slots for one side, given the heavy atom `x`, hydrogen `h`, and the
 /// heavy atom's covalent neighbours `nb`. `base` = 1 fills slots 2,3,4; `base` = 5 fills 6,7,8.
-/// Port of the `hbs1`/`hbs2` blocks of `setup_DH_Plus`.
+/// Port of the `hbs1`/`hbs2` blocks of `setup_DH_Plus`. Returns the other ways to fill them, where neighbours are equally
+/// far from the hydrogen.
 fn assign_refs(
     coords: &[Vec3],
     nat: &[u8],
@@ -444,9 +483,11 @@ fn assign_refs(
     h: usize,
     s: &mut [usize; 9],
     base: usize,
-) {
+) -> Vec<[usize; 3]> {
     let (i2, i3, i4) = (base, base + 1, base + 2); // slot indices (0-based)
     let dist_h = |a: usize| distance(coords, a, h);
+    let equal = |a: usize, b: usize| (dist_h(a) - dist_h(b)).abs() < ON_THE_BRANCH;
+    let mut others = Vec::new();
     let n = nb.len();
     if n == 3 || n == 4 {
         // three farthest-from-H neighbours, in descending order.
@@ -459,6 +500,18 @@ fn assign_refs(
         s[i2] = order[0];
         s[i3] = order[1];
         s[i4] = order[2];
+        if order.windows(2).any(|pair| equal(pair[0], pair[1])) {
+            for &a in nb.iter().filter(|&&a| equal(a, order[0])) {
+                for &b in nb.iter().filter(|&&b| b != a && equal(b, order[1])) {
+                    for &c in nb
+                        .iter()
+                        .filter(|&&c| c != a && c != b && equal(c, order[2]))
+                    {
+                        others.push([a, b, c]);
+                    }
+                }
+            }
+        }
     } else if n == 2 {
         let (far, other) = if dist_h(nb[0]) >= dist_h(nb[1]) {
             (nb[0], nb[1])
@@ -472,6 +525,9 @@ fn assign_refs(
         } else {
             x
         };
+        if equal(far, other) {
+            others.push([other, far, s[i4]]);
+        }
     } else if n == 1 {
         s[i2] = nb[0];
         // neighbours of the first bonded atom, farthest from H.
@@ -491,6 +547,9 @@ fn assign_refs(
         } else {
             x
         };
+        for &k in nc.iter().filter(|&&k| equal(k, best)) {
+            others.push([nb[0], k, s[i4]]);
+        }
     } else {
         // zero neighbours.
         let fill = if distance(coords, x, h) < bonding(nat, x, h) {
@@ -502,6 +561,8 @@ fn assign_refs(
         s[i3] = fill;
         s[i4] = fill;
     }
+    others.retain(|refs| refs[..] != s[base..base + 3]);
+    others
 }
 
 /// All covalent neighbours of `atom` (uncapped), used for the 1-neighbour reference lookup.
@@ -551,6 +612,8 @@ fn eh_plus(coords: &[Vec3], hb: &HBond, nat: &[u8]) -> f64 {
 
     // ---- side A (slot 1) target angles ----
     let (angle2_cos, torsion_cos) = match side_terms(coords, nat, hb.nrbondsa, s1, s2, s3, s4, h) {
+        // `if (torsion_cos < 0) return`: this side only. Side B uses `|cos|` (below).
+        Some((_, torsion_cos)) if torsion_cos < 0.0 => return 0.0,
         Some(v) => v,
         None => return 0.0,
     };
@@ -775,6 +838,19 @@ fn gnorm2<S: HbScalar>(d: &[S; 3]) -> S {
     d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
+#[inline]
+fn gdot<S: HbScalar>(a: &[S; 3], b: &[S; 3]) -> S {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+fn gcross<S: HbScalar>(a: &[S; 3], b: &[S; 3]) -> [S; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 fn distance_g<S: HbScalar>(c: &[[S; 3]], a: usize, b: usize) -> S {
     gnorm2(&gsub(c, a, b)).sqrt()
 }
@@ -808,7 +884,10 @@ fn bangle_cos_g<S: HbScalar>(c: &[[S; 3]], i: usize, j: usize, k: usize) -> S {
         // `bangle` returns 0 here, whose cosine is 1.
         return S::cst(1.0);
     }
-    ((d2ij + d2jk - d2ik) * 0.5 / xy).clamp2(-1.0, 1.0)
+    // A straight bond is one rounding away from a cosine beyond −1. Clamping it would take the curvature of the
+    // cosine there with it, so only the value is put back.
+    let cosine = (d2ij + d2jk - d2ik) * 0.5 / xy;
+    cosine - (cosine.val() - cosine.val().clamp(-1.0, 1.0))
 }
 
 /// `sin θ` at vertex `j` of `i-j-k`, from the cross product rather than from `√(1 − cos²θ)`.
@@ -837,9 +916,9 @@ fn bangle_sin_g<S: HbScalar>(c: &[[S; 3]], i: usize, j: usize, k: usize) -> S {
         return S::cst(0.0);
     }
     let n2 = gnorm2(&cross);
-    if n2.val() < 1.0e-40 {
-        // Exactly collinear. The one-sided derivative is a direction the geometry no longer
-        // carries, so there is nothing better than zero to return, and `√` of it would be a NaN.
+    if n2.val() < ON_THE_AXIS_2 {
+        // Collinear. The slope is that of a cone, up on every side, and its mean over the sides is zero. The
+        // side that rounding would choose has a second derivative of one over the rounding.
         return S::cst(0.0);
     }
     n2.sqrt() / denominator
@@ -859,84 +938,45 @@ fn shifted_angle_cos_g<S: HbScalar>(c: &[[S; 3]], i: usize, j: usize, k: usize, 
     shift.cos() * cos_theta + sin_shift * bangle_sin_g(c, i, j, k)
 }
 
-/// Generic twin of [`dang`].
-fn dang_g<S: HbScalar>(mut a1: S, mut a2: S, mut b1: S, mut b2: S) -> S {
-    let zero = 1.0e-6;
-    if (a1.val().abs() >= zero || a2.val().abs() >= zero)
-        && (b1.val().abs() >= zero || b2.val().abs() >= zero)
-    {
-        let anorm = (a1 * a1 + a2 * a2).sqrt().recip();
-        let bnorm = (b1 * b1 + b2 * b2).sqrt().recip();
-        a1 = a1 * anorm;
-        a2 = a2 * anorm;
-        b1 = b1 * bnorm;
-        b2 = b2 * bnorm;
-        let sinth = a1 * b2 - a2 * b1;
-        let costh = (a1 * b1 + a2 * b2).clamp2(-1.0, 1.0);
-        let rcos = costh.acos();
-        if rcos.val().abs() >= 4.0e-5 {
-            if sinth.val() > 0.0 {
-                return rcos - MOPAC_TWO_PI; // -(2π − rcos)
-            }
-            return -rcos;
-        }
-    }
-    S::cst(0.0)
-}
+/// The square of the distance, in Å, within which an atom counts as on the axis of an angle or a dihedral. MOPAC's
+/// `dang` has the same one.
+const ON_THE_AXIS_2: f64 = 1.0e-12;
 
-/// Generic twin of [`dihed`].
+/// Generic twin of [`dihed`], with the [`dang`] inside it.
+///
+/// MOPAC turns the `j–k` bond onto the z axis and measures the angle in the plane across it, and leaves the
+/// turn out where the bond is on the axis already. Its derivatives are differences of energies, so
+/// that costs it nothing. Differentiated, the turn that is left out is a turn that does not follow the
+/// atoms. The sine and the cosine here are products of vectors, which are the same in every frame.
+///
+/// The angle is `atan2(sin θ, cos θ)`. MOPAC's `acos(cos θ)` has the same value, but its second
+/// derivative is `(1 − cos²θ)^(−3/2)`, which at θ = 180° is rounding noise raised to a power: a
+/// planar `>N−` in a hydrogen bond sits exactly there. MOPAC's flat stretch within 4e-5 rad of
+/// θ = 0 is not copied either, since it has no curvature. The value and the first two derivatives
+/// of `atan2` come from turning the frame by the angle itself: there `sin θ' = 0`, and
+/// `θ' = tan θ' + O(θ'³)`.
 fn dihed_g<S: HbScalar>(c: &[[S; 3]], i: usize, j: usize, k: usize, l: usize) -> S {
-    let xi1 = c[i][0] - c[k][0];
-    let xj1 = c[j][0] - c[k][0];
-    let xl1 = c[l][0] - c[k][0];
-    let yi1 = c[i][1] - c[k][1];
-    let yj1 = c[j][1] - c[k][1];
-    let yl1 = c[l][1] - c[k][1];
-    let zi1 = c[i][2] - c[k][2];
-    let zj1 = c[j][2] - c[k][2];
-    let zl1 = c[l][2] - c[k][2];
-    let dist = (xj1 * xj1 + yj1 * yj1 + zj1 * zj1).sqrt();
-    let cosa = if dist.val() > 0.0 {
-        (zj1 / dist).clamp2(-1.0, 1.0)
-    } else {
-        S::cst(0.0)
-    };
-    let ddd = -(cosa * cosa) + 1.0;
-
-    let yxdist = if ddd.val() > 0.0 {
-        dist * ddd.sqrt()
-    } else {
-        S::cst(0.0)
-    };
-    let (xi2, xl2, yi2, yl2, costh, sinth);
-    if ddd.val() > 0.0 && yxdist.val() > 1.0e-6 {
-        let cosph = yj1 / yxdist;
-        let sinph = xj1 / yxdist;
-        xi2 = xi1 * cosph - yi1 * sinph;
-        xl2 = xl1 * cosph - yl1 * sinph;
-        yi2 = xi1 * sinph + yi1 * cosph;
-        let yj2 = xj1 * sinph + yj1 * cosph;
-        yl2 = xl1 * sinph + yl1 * cosph;
-        costh = cosa;
-        sinth = yj2 / dist;
-    } else {
-        xi2 = xi1;
-        xl2 = xl1;
-        yi2 = yi1;
-        yl2 = yl1;
-        costh = cosa;
-        sinth = S::cst(0.0);
+    let axis = gsub(c, j, k);
+    let length = gnorm2(&axis).sqrt();
+    if length.val() == 0.0 {
+        return S::cst(0.0);
     }
-    let yi3 = yi2 * costh - zi1 * sinth;
-    let yl3 = yl2 * costh - zl1 * sinth;
-    let mut angle = dang_g(xl2, yl3, xi2, yi3);
-    if angle.val() < 0.0 {
-        angle = angle + 2.0 * PI;
+    let axis = [axis[0] / length, axis[1] / length, axis[2] / length];
+    // The offsets of the two ends from the axis, turned by a right angle.
+    let first = gcross(&axis, &gsub(c, i, k));
+    let last = gcross(&axis, &gsub(c, l, k));
+    let on_the_axis = |v: &[S; 3]| gnorm2(v).val() < ON_THE_AXIS_2;
+    if on_the_axis(&first) || on_the_axis(&last) {
+        return S::cst(0.0);
     }
-    if angle.val() >= MOPAC_TWO_PI {
-        angle = S::cst(0.0);
-    }
-    angle
+    let sine = gdot(&axis, &gcross(&last, &first));
+    let cosine = gdot(&last, &first);
+    let angle = sine.val().atan2(cosine.val());
+    let (s0, c0) = angle.sin_cos();
+    let turned = (sine * c0 - cosine * s0) / (cosine * c0 + sine * s0);
+    // MOPAC's range is [0, 2π).
+    let origin = if angle < 0.0 { angle + 2.0 * PI } else { angle };
+    turned - turned.val() + origin
 }
 
 /// Generic twin of [`wrap_pi`].
@@ -951,6 +991,15 @@ fn wrap_pi_g<S: HbScalar>(mut v: S) -> S {
     v
 }
 
+/// How close to a branch of the model a structure is still on it.
+///
+/// The EH+ terms take a maximum of two cosines, the size of a third, and the size of the angle by which a
+/// nitrogen is out of plane. A flat molecule sits exactly where these change over: the energy is the same
+/// from both sides and its slope is not. The derivatives there are the mean of the two sides. That is what a
+/// central difference gives, it has the symmetry of the molecule, and it does not leave the choice to
+/// the last bit of a coordinate, which changes when the molecule is turned.
+const ON_THE_BRANCH: f64 = 1.0e-9;
+
 /// Generic twin of [`side_terms`]. The `angle2_shift`/`torsion_shift` targets are kept as `S`
 /// (not `f64`) because the NR3 branch feeds a geometry-dependent (`dihed_g`) correction into them.
 #[allow(clippy::too_many_arguments)]
@@ -963,12 +1012,14 @@ fn side_terms_g<S: HbScalar>(
     r2: usize,
     r3: usize,
     h: usize,
-) -> Option<(S, S)> {
+    side: f64,
+) -> Option<(S, S, bool)> {
     let mut angle2_shift = S::cst(0.0);
     let mut angle2_shift_2 = S::cst(0.0);
     let mut torsion_shift = S::cst(0.0);
     let mut torsion_check_set = false;
     let mut torsion_check_set2 = false;
+    let mut flat = false;
 
     if nat[heavy] == 8 {
         if nrbonds == 1 {
@@ -1006,7 +1057,14 @@ fn side_terms_g<S: HbScalar>(
         // tc = if tc < 0 { -PI - tc } else { PI - tc }
         tc = if tc.val() < 0.0 { -tc - PI } else { -tc + PI };
         let tc_bac = tc;
-        let mut tcp = if tc.val() < 0.0 { -tc } else { tc };
+        flat = tc.val().abs() < ON_THE_BRANCH;
+        let mut tcp = if flat {
+            tc * side
+        } else if tc.val() < 0.0 {
+            -tc
+        } else {
+            tc
+        };
         tcp = tcp * (180.0 / PI);
         // torsion_shift += deg((54.74 - tcp)/54.74*35.26);  deg(x) = x·π/180
         let d_shift = (-tcp + 54.74) / 54.74 * 35.26 * (PI / 180.0);
@@ -1014,7 +1072,7 @@ fn side_terms_g<S: HbScalar>(
         let a_shift = (-tcp + 54.74) / 54.74 * 19.48 * (PI / 180.0);
         angle2_shift = angle2_shift - a_shift;
         angle2_shift_2 = angle2_shift;
-        torsion_check = tc_bac;
+        torsion_check = if flat { S::cst(side) } else { tc_bac };
     }
 
     // `cos(shift − θ)` straight from the geometry. Writing it as `(shift − bangle_g(..)).cos()`,
@@ -1023,9 +1081,7 @@ fn side_terms_g<S: HbScalar>(
     // [`bangle_cos_g`].
     let mut angle2_cos = shifted_angle_cos_g(coords, r1, heavy, h, angle2_shift);
     let angle2_cos_2 = shifted_angle_cos_g(coords, r1, heavy, h, angle2_shift_2);
-    if angle2_cos_2.val() > angle2_cos.val() {
-        angle2_cos = angle2_cos_2;
-    }
+    angle2_cos = greater(angle2_cos, angle2_cos_2);
     if angle2_cos.val() <= 0.0 {
         return None;
     }
@@ -1057,7 +1113,7 @@ fn side_terms_g<S: HbScalar>(
         let tv2 = wrap_pi_g(-torsion_shift - torsion_correct);
         let c1 = tv.cos();
         let c2 = tv2.cos();
-        torsion_cos = if c2.val() > c1.val() { c2 } else { c1 };
+        torsion_cos = greater(c1, c2);
     }
     if distance_g(coords, h, heavy).val() > distance_g(coords, h, r1).val() && torsion_check_set2 {
         torsion_cos = S::cst(0.0);
@@ -1065,13 +1121,43 @@ fn side_terms_g<S: HbScalar>(
     if r2 == r3 || h == r3 {
         torsion_cos = S::cst(1.0);
     }
-    Some((angle2_cos, torsion_cos))
+    Some((angle2_cos, torsion_cos, flat))
+}
+
+/// The greater of two, or their mean where they are the same.
+fn greater<S: HbScalar>(a: S, b: S) -> S {
+    let ahead = a.val() - b.val();
+    if ahead.abs() < ON_THE_BRANCH {
+        (a + b) * 0.5
+    } else if ahead > 0.0 {
+        a
+    } else {
+        b
+    }
 }
 
 /// Generic twin of [`eh_plus`]: one hydrogen bond's EH+ energy (kcal/mol) over any [`HbScalar`].
 fn eh_plus_g<S: HbScalar>(coords: &[[S; 3]], hb: &HBond, nat: &[u8]) -> S {
+    let on = |a: f64, b: f64| eh_plus_on_g(coords, hb, nat, [a, b]);
+    match on(1.0, 1.0) {
+        (e, [false, false]) => e,
+        (e, [true, false]) => (e + on(-1.0, 1.0).0) * 0.5,
+        (e, [false, true]) => (e + on(1.0, -1.0).0) * 0.5,
+        (e, [true, true]) => (e + on(-1.0, 1.0).0 + on(1.0, -1.0).0 + on(-1.0, -1.0).0) * 0.25,
+    }
+}
+
+/// [`eh_plus_g`] with a flat nitrogen at either end taken to be on the given side of its plane, and
+/// whether there is one at each.
+fn eh_plus_on_g<S: HbScalar>(
+    coords: &[[S; 3]],
+    hb: &HBond,
+    nat: &[u8],
+    sides: [f64; 2],
+) -> (S, [bool; 2]) {
+    let nothing = (S::cst(0.0), [false; 2]);
     if hb.disabled {
-        return S::cst(0.0);
+        return nothing;
     }
     let a0 = PM7_A0;
     let scale_nsp3 = -0.171271 * a0 * a0;
@@ -1095,20 +1181,23 @@ fn eh_plus_g<S: HbScalar>(coords: &[[S; 3]], hb: &HBond, nat: &[u8]) -> S {
     // differentiates as `0 × ∞`; see [`bangle_cos_g`].
     let angle_cos = -bangle_cos_g(coords, s1, h, s5);
     if angle_cos.val() <= 0.0 {
-        return S::cst(0.0);
+        return nothing;
     }
 
-    let (angle2_cos, torsion_cos) = match side_terms_g(coords, nat, hb.nrbondsa, s1, s2, s3, s4, h)
-    {
-        Some(v) => v,
-        None => return S::cst(0.0),
-    };
-    let (angle2_cos_new, torsion_cos_new_signed) =
-        match side_terms_g(coords, nat, hb.nrbondsb, s5, s6, s7, s8, h) {
+    let (angle2_cos, torsion_cos, flat_a) =
+        match side_terms_g(coords, nat, hb.nrbondsa, s1, s2, s3, s4, h, sides[0]) {
+            Some((_, torsion_cos, _)) if torsion_cos.val() < -ON_THE_BRANCH => return nothing,
+            // On the edge of what is cut off.
+            Some((a, t, flat)) if t.val() < ON_THE_BRANCH => (a, t * 0.5, flat),
             Some(v) => v,
-            None => return S::cst(0.0),
+            None => return nothing,
         };
-    let torsion_cos_new = torsion_cos_new_signed.abs();
+    let (angle2_cos_new, torsion_cos_new_signed, flat_b) =
+        match side_terms_g(coords, nat, hb.nrbondsb, s5, s6, s7, s8, h, sides[1]) {
+            Some(v) => v,
+            None => return nothing,
+        };
+    let torsion_cos_new = greater(torsion_cos_new_signed, -torsion_cos_new_signed);
 
     let scale_a = if nat[s1] == 7 {
         if hb.nrbondsa >= 3 {
@@ -1165,7 +1254,7 @@ fn eh_plus_g<S: HbScalar>(coords: &[[S; 3]], hb: &HBond, nat: &[u8]) -> S {
         let short = (g.powi(2) * -80.0).exp() * angle_cos.powi(4) * -2.5;
         e = e + short;
     }
-    e
+    (e, [flat_a, flat_b])
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,6 +1303,27 @@ struct ExtendedCluster {
 impl ExtendedCluster {
     fn build(molecule: &Molecule) -> Self {
         let _stage = crate::profile::stage("hbond: cluster build");
+        // Atoms spread over several cells are gathered into one first: the image search below only
+        // reaches the neighbours of a compact cell. Each entry's translation is still counted
+        // from where the caller put the atom, which is what the phonon phases need.
+        let offsets = molecule
+            .cell
+            .and_then(|cell| crate::pbc::images::home_offsets(molecule, &cell));
+        let gathered = match (&offsets, molecule.cell) {
+            (Some(offsets), Some(cell)) => {
+                let mut m = molecule.clone();
+                for (atom, n) in m.atoms.iter_mut().zip(offsets) {
+                    atom.position -= cell.translation(*n);
+                }
+                Some(m)
+            }
+            _ => None,
+        };
+        let molecule = gathered.as_ref().unwrap_or(molecule);
+        let home = |ia: usize, t: [i32; 3]| match &offsets {
+            Some(n) => [t[0] - n[ia][0], t[1] - n[ia][1], t[2] - n[ia][2]],
+            None => t,
+        };
         let coords = coords_angstrom(molecule);
         let nat = atomic_numbers(molecule);
         let n_central = coords.len();
@@ -1222,12 +1332,16 @@ impl ExtendedCluster {
             coords,
             nat,
             parent,
-            translation: vec![[0, 0, 0]; n_central],
+            translation: (0..n_central).map(|ia| home(ia, [0, 0, 0])).collect(),
             n_central,
         };
         let Some(cell) = molecule.cell else {
             return out;
         };
+        // Nothing bonds in a crystal without hydrogen.
+        if !out.nat.contains(&1) {
+            return out;
+        }
         let reach = IMAGE_REACH_ANGSTROM * crate::constants::ANGSTROM_TO_BOHR;
         let images = cell.image_indices(reach, cell_span(&cell));
         let central: Vec<Vec3> = molecule.atoms.iter().map(|a| a.position).collect();
@@ -1250,7 +1364,7 @@ impl ExtendedCluster {
                     out.coords.push(p * PM7_A0);
                     out.nat.push(molecule.atoms[ia].z);
                     out.parent.push(ia);
-                    out.translation.push(t);
+                    out.translation.push(home(ia, t));
                 }
             }
         }
@@ -1344,7 +1458,16 @@ pub fn hydrogen_bond_gradient_and_virial(molecule: &Molecule) -> (Vec<Vec3>, cra
     };
     let contributions: Vec<(usize, Vec3)> = hbonds
         .par_iter()
-        .flat_map_iter(|hb| hbond_gradient_block(hb, &ext.coords, &ext.nat))
+        .flat_map_iter(|hb| {
+            let choices = hb.choices(&ext.coords, &ext.nat);
+            let share = 1.0 / choices.len() as f64;
+            let mut terms = Vec::new();
+            for choice in &choices {
+                let block = hbond_gradient_block(choice, &ext.coords, &ext.nat);
+                terms.extend(block.into_iter().map(|(atom, value)| (atom, value * share)));
+            }
+            terms
+        })
         .collect();
     let mut gradient = vec![Vec3::zero(); n];
     let mut virial = crate::math::Mat3::zero();
@@ -1436,7 +1559,12 @@ pub fn add_hbond_hessian(molecule: &Molecule, hess: &mut crate::linalg::Matrix) 
     let contribs: Vec<(usize, usize, f64)> = hbond_pool().install(|| {
         hbonds
             .par_iter()
-            .flat_map_iter(|hb| hbond_hessian_block(hb, &ext.coords, &ext.nat, unit))
+            .flat_map_iter(|hb| {
+                let choices = hb.choices(&ext.coords, &ext.nat);
+                let unit = unit / choices.len() as f64;
+                let block = |choice| hbond_hessian_block(choice, &ext.coords, &ext.nat, unit);
+                choices.iter().flat_map(block).collect::<Vec<_>>()
+            })
             .collect()
     });
     // Map cluster degrees of freedom back to the central cell's.
@@ -1471,7 +1599,12 @@ pub fn add_hbond_hessian_phased(
     let contribs: Vec<(usize, usize, f64)> = hbond_pool().install(|| {
         hbonds
             .par_iter()
-            .flat_map_iter(|hb| hbond_hessian_block(hb, &ext.coords, &ext.nat, unit))
+            .flat_map_iter(|hb| {
+                let choices = hb.choices(&ext.coords, &ext.nat);
+                let unit = unit / choices.len() as f64;
+                let block = |choice| hbond_hessian_block(choice, &ext.coords, &ext.nat, unit);
+                choices.iter().flat_map(block).collect::<Vec<_>>()
+            })
             .collect()
     });
     for (row, col, v) in contribs {

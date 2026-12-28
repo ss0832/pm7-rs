@@ -76,10 +76,11 @@ fn periodic(kmesh: KMesh) -> Pm7Options {
 fn a_rattled_gamma_point_cell_converges_within_the_default_iteration_budget() {
     let r = converge(&silicon(&RATTLED), &periodic(KMesh::Gamma));
     assert!(r.converged, "Γ-point SCF reported non-convergence");
-    // The undistorted cell converges in single digits; this one needs the level shift and
-    // lands around 120. The bound is the default `max_scf`, i.e. "it converges at all".
+    // The undistorted cell converges in single digits. This one spends the mixing's budget of 200
+    // and is finished by the descent, whose steps are counted as well.
+    assert!((r.total_hartree() + 15.126485312667).abs() < 1.0e-9);
     assert!(
-        r.iterations <= 200,
+        r.iterations <= 400,
         "Γ-point SCF took {} iterations",
         r.iterations
     );

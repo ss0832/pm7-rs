@@ -130,6 +130,8 @@ fn exchange_switch(r2: f64, inner: f64, outer: f64) -> f64 {
 /// (rayon) into small per-atom / per-pair contribution blocks, then scattered into `F`
 /// serially in the original order. Because the scatter order and each block's inner
 /// accumulation order are unchanged, the result is **bit-identical** to a serial build.
+///
+/// In eV.
 pub fn build_fock_spin(
     molecule: &Molecule,
     basis: &Basis,
@@ -146,6 +148,8 @@ pub fn build_fock_spin(
 /// [`build_fock_spin`]; `Some((inner, outer))` weights each atom pair's exchange block by
 /// the internal `exchange_switch` and skips it entirely beyond `outer`. Coulomb (J) is never cut. Intended
 /// for the analytic-Hessian CPHF, whose per-DOF response Fock builds dominate the cost.
+///
+/// In eV.
 pub fn build_fock_spin_x(
     molecule: &Molecule,
     basis: &Basis,
@@ -429,6 +433,8 @@ pub fn build_fock_spin_x(
 /// So `J` and the long-range terms go into `F(0)` and `K` into `F(T)`. Summing over `T`
 /// reproduces the Γ-point Fock exactly, which is what makes `KMesh::grid(1,1,1)` agree with
 /// `KMesh::Gamma`.
+///
+/// In eV.
 pub fn build_fock_spin_bloch(
     molecule: &Molecule,
     basis: &Basis,
@@ -561,20 +567,15 @@ pub fn build_fock_spin_bloch(
 
         // Long-range exchange, resolved by Born–von Kármán residue class. Each class carries
         // its own lattice sum over the *supercell*, and its own density block, so the whole
-        // term disperses with k instead of being frozen at `T = 0`.
+        // term disperses with k instead of being frozen at `T = 0`. The block goes to the
+        // images of `b` nearest to `a`; see `bvk_images`.
         let n_atoms = basis.atom_offset.len();
         let bvk = ew.exchange.as_ref().ok_or_else(|| {
             crate::error::Pm7Error::InvalidInput(
                 "a k-point Fock build needs the Born-von Karman exchange sums".into(),
             )
         })?;
-        for (class, t) in bvk.translations.iter().enumerate() {
-            let values = &bvk.values[class];
-            let index = p_spin
-                .position(*t)
-                .expect("density blocks cover the BvK residue classes");
-            let p_t = p_spin.block(index).clone();
-            let target = f.at_mut(*t);
+        for (values, images) in bvk.values.iter().zip(&bvk.images) {
             for ia in 0..n_atoms {
                 let (oa, na) = (basis.atom_offset[ia], basis.atom_norb[ia]);
                 for ib in 0..n_atoms {
@@ -583,9 +584,17 @@ pub fn build_fock_spin_bloch(
                         continue;
                     }
                     let (ob, nb) = (basis.atom_offset[ib], basis.atom_norb[ib]);
-                    for mu in 0..na {
-                        for la in 0..nb {
-                            target[(oa + mu, ob + la)] -= p_t[(oa + mu, ob + la)] * m;
+                    for (t, share) in &images[ia * n_atoms + ib] {
+                        let share = m * share;
+                        let index = p_spin
+                            .position(*t)
+                            .expect("density blocks cover the BvK exchange images");
+                        let p_t = p_spin.block(index);
+                        let target = f.at_mut(*t);
+                        for mu in 0..na {
+                            for la in 0..nb {
+                                target[(oa + mu, ob + la)] -= p_t[(oa + mu, ob + la)] * share;
+                            }
                         }
                     }
                 }
@@ -644,7 +653,7 @@ pub(crate) fn one_centre_block(
     block
 }
 
-/// RHF (closed-shell) Fock: `F = H_core + J(P) − K(½P)`.
+/// RHF (closed-shell) Fock: `F = H_core + J(P) − K(½P)`, in eV.
 pub fn build_fock(
     molecule: &Molecule,
     basis: &Basis,
@@ -661,7 +670,7 @@ pub fn build_fock(
 // 4 MB of integral blocks, which stays in L3 across calls. See `hessian::cphf_ov`.
 
 /// [`build_fock`] with an optional smooth long-range-exchange cutoff `(inner, outer)` in Bohr.
-/// `None` is bit-identical to [`build_fock`]. See [`build_fock_spin_x`].
+/// `None` is bit-identical to [`build_fock`]. See [`build_fock_spin_x`]. In eV.
 pub fn build_fock_x(
     molecule: &Molecule,
     basis: &Basis,
@@ -683,4 +692,21 @@ pub fn build_fock_x(
         &half,
         exchange_cutoff,
     )
+}
+
+/// Checked by `cargo kani`, for the nine orbitals of an atom.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn a_pair_of_orbitals_has_a_place_of_its_own() {
+        let q: [usize; 4] = kani::any();
+        kani::assume(q.iter().all(|&i| i < 9));
+        let [i, j, k, l] = q;
+        let same = (i == k && j == l) || (i == l && j == k);
+        assert!(pack9(i, j) < 45 && PACK[i][j] == pack9(i, j));
+        assert!((pack9(i, j) == pack9(k, l)) == same);
+        assert!(crate::integrals::pack(i, j) == pack9(i, j));
+    }
 }

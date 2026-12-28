@@ -178,7 +178,7 @@ const SCF: &[&str] = &["", "--scf-tolerance 1e-5", "--max-scf 400"];
 // The CPHF budget, a private constant through 0.2.2. Crossed on `phonons` rather than on the
 // molecular block because that is where it binds: a small-gap cell is the case that needs it.
 const CPHF: &[&str] = &["", "--cphf-max-iterations 400"];
-const FIELD: &[&str] = &["", "--field 0.2,0,0", "--field 0,0,-0.5"];
+const FIELD: &[&str] = &["", "--field 0.004,0,0", "--field 0,0,-0.01"];
 const EXCHANGE: &[&str] = &["", "--exchange-cutoff 6 12", "--exchange-cutoff 0 8"];
 const IR: &[&str] = &["", "--ir"];
 const PROJECTION: &[&str] = &["", "--projection none", "--projection translations"];
@@ -192,9 +192,9 @@ const OPT_OUTPUT: &[&str] = &["", "--opt-output {out}", "--output {out}"];
 const OPT: &[&str] = &[
     "",
     "--opt-cell",
-    "--gtol 1e-2",
+    "--gtol 4e-4",
     "--opt-max-iter 3",
-    "--stress-tol 1e-4",
+    "--stress-tol 4e-6",
     "--stability-every 2",
 ];
 // Is the converged SCF a minimum? `follow` is the one that can *change* the answer, so it belongs
@@ -208,8 +208,8 @@ const KMESH: &[&str] = &["", "--kpoints 2 1 1", "--kpoints 2 2 2"];
 const KSHIFT: &[&str] = &["", "--kshift 0.5 0.0 0.0"];
 // Every per-axis pattern, including the ones that need the lattice vectors reordered.
 const PBC: &[&str] = &["", "--pbc TTT", "--pbc TFT", "--pbc FTF", "--pbc TTF"];
-const SMEARING_A: &[&str] = &["", "--smearing fermi 0.2", "--smearing mp 0.15"];
-const SMEARING_B: &[&str] = &["", "--smearing gauss 0.1", "--smearing none 0.0"];
+const SMEARING_A: &[&str] = &["", "--smearing fermi 0.007", "--smearing mp 0.0055"];
+const SMEARING_B: &[&str] = &["", "--smearing gauss 0.0037", "--smearing none 0.0"];
 const PBC_MODE_ALL: &[&str] = &["", "--pbc-mode ewald", "--pbc-mode mopac"];
 const PBC_MODE: &[&str] = &["", "--pbc-mode mopac"];
 const SUPERCELL: &[&str] = &["", "--supercell 2 1 1", "--supercell 2 2 2"];
@@ -219,7 +219,7 @@ const ASR: &[&str] = &["", "--no-acoustic-sum-rule", "--acoustic-sum-rule"];
 const LO_TO: &[&str] = &["", "--lo-to 1,0,0"];
 const QPOINTS_PAIR: &[&str] = &["", "--qpoints 0,0,0 0.5,0,0"];
 const QPOINTS: &[&str] = &["", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0"];
-const KPATH: &[&str] = &["", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0 0.5,0.5,0.0"];
+const KPATH: &[&str] = &["", "--qpoints 0,0,0", "--qpoints 0,0,0 0.5,0,0 0.25,0,0"];
 const EXTENT: &[&str] = &[
     "",
     "--slab-thickness 3.33",
@@ -570,14 +570,16 @@ const REJECTIONS: &[(&str, &str)] = &[
         "dielectric {diamond} --slab-thickness 3.3",
         "already has a volume",
     ),
-    ("frequencies {diamond} --ir", "born"),
-    ("phonons {sheet} --lo-to 1,0,0", "needs a 3-D cell"),
+    (
+        "phonons {sheet} --lo-to 0,0,1",
+        "out of the periodic directions",
+    ),
     ("phonons {diamond} --lo-to 0,0,0", "non-zero vector"),
     // Advertised in --help and refused on purpose: the truncated MOPAC lattice sum was never
     // finished. The refusal is the contract, so it is pinned here rather than left to chance.
     (
         "energy {diamond} --pbc-mode mopac",
-        "MopacCluster is not implemented yet",
+        "MopacCluster is not implemented",
     ),
     (
         "energy {diamond} --pbc-mode mopac --kpoints 2 2 2",
@@ -905,7 +907,7 @@ fn the_advertised_mopac_lattice_sum_refuses_with_its_explanation() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "mopac mode is not implemented");
     assert!(
-        stderr.contains("MopacCluster is not implemented yet") && stderr.contains("PbcMode::Ewald"),
+        stderr.contains("MopacCluster is not implemented") && stderr.contains("PbcMode::Ewald"),
         "the refusal must name the alternative: {stderr}"
     );
     // On a molecule the same flag is refused earlier and for a different reason: there is no cell,
@@ -956,7 +958,7 @@ const DIFFERENTIAL: &[(&str, &str, &str)] = &[
     (
         "smearing",
         "energy {diamond} --kpoints 2 2 2",
-        "--smearing fermi 0.5",
+        "--smearing fermi 0.018",
     ),
     ("cell", "energy {h2}", "--cell 2.6,0,0"),
     ("method", "energy {water}", "--method pm7-ts"),
@@ -966,7 +968,7 @@ const DIFFERENTIAL: &[(&str, &str, &str)] = &[
         "energy {methyl} --multiplicity 2",
         "--multiplicity 4",
     ),
-    ("field", "energy {water}", "--field 0.5,0,0"),
+    ("field", "energy {water}", "--field 0.01,0,0"),
     ("json", "energy {water}", "--json"),
     ("no-diis", "energy {water}", "--no-diis"),
     (
@@ -1022,11 +1024,6 @@ const DIFFERENTIAL: &[(&str, &str, &str)] = &[
         "frequencies {water}",
         "--cphf-max-iterations 400",
     ),
-    // The molecular SCF with DIIS on: `--scf-tolerance` reaches `Pm7Options::p_tol` and then
-    // makes no difference in either direction, because `scf.rs` accepts convergence on
-    // `de < e_tol && (dp < p_tol || residual_ok)` and the DIIS residual satisfies the second
-    // clause first. 1e-1 and 1e-12 both stop water at eleven iterations. On the periodic path,
-    // and on this same molecule with `--no-diis`, the flag does what it says.
     (
         "scf-tolerance-molecular",
         "energy {water}",
@@ -1051,7 +1048,11 @@ const DIFFERENTIAL: &[(&str, &str, &str)] = &[
     // without a word.
     ("no-cell-kpoints", "energy {water}", "--kpoints 2 2 2"),
     ("no-cell-kshift", "energy {water}", "--kshift 0.5 0.5 0.5"),
-    ("no-cell-smearing", "energy {water}", "--smearing fermi 0.5"),
+    (
+        "no-cell-smearing",
+        "energy {water}",
+        "--smearing fermi 0.018",
+    ),
     ("no-cell-pbc-mode", "energy {water}", "--pbc-mode mopac"),
 ];
 
@@ -1081,7 +1082,6 @@ const KNOWN_NO_OPS: &[&str] = &[
     "acoustic-sum-rule-default",
     "max-scf-headroom",
     "cphf-max-iterations-headroom",
-    "scf-tolerance-molecular",
 ];
 
 /// The one thing a single invocation cannot see: a flag that was accepted and never read.

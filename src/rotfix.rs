@@ -32,10 +32,9 @@ use crate::params::Pm7Element;
 
 /// Central-difference step for first derivatives (Bohr); near-optimal for f' rounding.
 const H: f64 = 1.0e-5;
-/// Larger step for the second-order Hessian stencil: a tight step makes the second
-/// difference `f(+h) − 2f(0) + f(−h)` lose ~10 digits to cancellation, so `~2e-3` balances
-/// rounding (∝ ε/h²) against truncation (∝ h²) for the curvature.
-const H2: f64 = 2.0e-3;
+/// Step of the second-order stencil. The rounding of a second difference grows as `1/h²` and its truncation as `h²`:
+/// at `5e-4` both are below 3e-7 Hartree/Bohr² for the first-row diatomics, where `2e-3` left up to 1.3e-5.
+const H2: f64 = 5.0e-4;
 /// Angular window (≈ `acos(1 - TOL)` ≈ 0.8°) around the singular axis.
 const TOL: f64 = 1.0e-4;
 
@@ -45,34 +44,85 @@ const TOL: f64 = 1.0e-4;
 /// Both signs matter on the sp path: `+x` is singular for the two-electron rotation and `−x` for
 /// the overlap rotation, because the two feed opposite arguments to the same routine. See the
 /// module docs.
-pub(crate) fn near_frame_singularity(d: Vec3, has_d: bool) -> bool {
+///
+/// The overlap and the two-electron integrals choose their kernels independently
+/// ([`crate::overlap_d::pair_overlap`]), so either one's axis is enough.
+pub(crate) fn near_frame_singularity(
+    ea: &Pm7Element,
+    eb: &Pm7Element,
+    d: Vec3,
+    has_d: bool,
+) -> bool {
     let n2 = d.x * d.x + d.y * d.y + d.z * d.z;
     if n2 <= 0.0 {
         return false;
     }
     let n = n2.sqrt();
-    if has_d {
-        (d.x * d.x + d.y * d.y).sqrt() / n < TOL
+    let closed_form =
+        crate::overlap_d::uses_closed_form(ea) && crate::overlap_d::uses_closed_form(eb);
+    // `integrals::pair_two_electron_g` picks its kernel per pair, so a light pair inside a
+    // d-bearing molecule still meets the sp rotation in the second derivatives.
+    let sp_kernel = !has_d || !crate::integrals::uses_d_kernel_pair(ea, eb);
+    ((has_d || !closed_form) && along_z(d, n)) || ((sp_kernel || closed_form) && along_x(d, n))
+}
+
+#[inline]
+fn along_z(d: Vec3, n: f64) -> bool {
+    (d.x * d.x + d.y * d.y).sqrt() / n < TOL
+}
+
+#[inline]
+fn along_x(d: Vec3, n: f64) -> bool {
+    (d.x / n).abs() > 1.0 - TOL
+}
+
+fn overlap_is_singular(ea: &Pm7Element, eb: &Pm7Element, d: Vec3) -> bool {
+    let n = d.norm();
+    if n <= 0.0 {
+        return false;
+    }
+    if crate::overlap_d::uses_closed_form(ea) && crate::overlap_d::uses_closed_form(eb) {
+        along_x(d, n)
     } else {
-        (d.x / n).abs() > 1.0 - TOL
+        along_z(d, n)
     }
 }
 
-/// f64 overlap block (9×9; sp fills the leading 4×4) for a displacement `d`.
-fn s_f64(ea: &Pm7Element, eb: &Pm7Element, d: Vec3, has_d: bool) -> [[f64; 9]; 9] {
-    if has_d {
-        crate::overlap_d::diat_overlap::<f64>(ea, eb, [d.x, d.y, d.z])
-    } else {
-        let mut s9 = [[0.0f64; 9]; 9];
-        if let Ok(s4) = crate::overlap::diatom_overlap(ea, Vec3::zero(), eb, d) {
-            for i in 0..4 {
-                for j in 0..4 {
-                    s9[i][j] = s4[i][j];
-                }
-            }
-        }
-        s9
+/// The overlap block with exact first derivatives in the displacement.
+pub(crate) fn overlap_dual(
+    ea: &Pm7Element,
+    eb: &Pm7Element,
+    d: Vec3,
+) -> crate::error::Result<[[Dual; 9]; 9]> {
+    if overlap_is_singular(ea, eb, d) {
+        return Ok(pair_dual_fd(ea, eb, d).1);
     }
+    crate::overlap_d::pair_overlap::<Dual>(
+        ea,
+        eb,
+        [Dual::var(d.x, 0), Dual::var(d.y, 1), Dual::var(d.z, 2)],
+    )
+}
+
+/// The overlap block with exact first and second derivatives in the displacement.
+pub(crate) fn overlap_dual2(
+    ea: &Pm7Element,
+    eb: &Pm7Element,
+    d: Vec3,
+) -> crate::error::Result<[[Dual2; 9]; 9]> {
+    if overlap_is_singular(ea, eb, d) {
+        return Ok(pair_dual2_fd(ea, eb, d).1);
+    }
+    crate::overlap_d::pair_overlap::<Dual2>(
+        ea,
+        eb,
+        [Dual2::var(d.x, 0), Dual2::var(d.y, 1), Dual2::var(d.z, 2)],
+    )
+}
+
+/// f64 overlap block (9×9; sp fills the leading 4×4) for a displacement `d`.
+fn s_f64(ea: &Pm7Element, eb: &Pm7Element, d: Vec3) -> [[f64; 9]; 9] {
+    crate::overlap_d::pair_overlap::<f64>(ea, eb, [d.x, d.y, d.z]).unwrap_or([[0.0; 9]; 9])
 }
 
 const AXES: [Vec3; 3] = [
@@ -100,17 +150,16 @@ pub(crate) fn pair_dual_fd(
     ea: &Pm7Element,
     eb: &Pm7Element,
     d: Vec3,
-    has_d: bool,
 ) -> (PairTwoElecG<Dual>, [[Dual; 9]; 9]) {
     let te0 = pair_two_electron_g::<f64>(ea, eb, [d.x, d.y, d.z]);
-    let s0 = s_f64(ea, eb, d, has_d);
+    let s0 = s_f64(ea, eb, d);
     let (mut tp, mut tm, mut sp, mut sm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for a in AXES {
         let (dp, dm) = (d + a * H, d - a * H);
         tp.push(pair_two_electron_g::<f64>(ea, eb, [dp.x, dp.y, dp.z]));
         tm.push(pair_two_electron_g::<f64>(ea, eb, [dm.x, dm.y, dm.z]));
-        sp.push(s_f64(ea, eb, dp, has_d));
-        sm.push(s_f64(ea, eb, dm, has_d));
+        sp.push(s_f64(ea, eb, dp));
+        sm.push(s_f64(ea, eb, dm));
     }
     let du = |v: f64, p: [f64; 3], m: [f64; 3]| Dual {
         v,
@@ -203,10 +252,9 @@ pub(crate) fn pair_dual2_fd(
     ea: &Pm7Element,
     eb: &Pm7Element,
     d: Vec3,
-    has_d: bool,
 ) -> (PairTwoElecG<Dual2>, [[Dual2; 9]; 9]) {
     let te = |dd: Vec3| pair_two_electron_g::<f64>(ea, eb, [dd.x, dd.y, dd.z]);
-    let sv = |dd: Vec3| s_f64(ea, eb, dd, has_d);
+    let sv = |dd: Vec3| s_f64(ea, eb, dd);
     let te0 = te(d);
     let s0 = sv(d);
     // Per-axis ± and per-pair ±± stencil points (larger step for curvature precision).

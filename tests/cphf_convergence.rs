@@ -19,7 +19,9 @@
 //! the SCF and the gradient but **no** part of the CPHF: it central-differences the analytic
 //! gradient instead of solving a response. A CPHF that stopped early disagrees with it.
 
-use pm7_rs::{analytic_hessian, numerical_hessian, Molecule, Pm7Options, Pm7Parameters};
+mod ev_units;
+use ev_units::{analytic_hessian, numerical_hessian};
+use pm7_rs::{Molecule, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::standard().expect("PM7 parameters")
@@ -37,7 +39,7 @@ fn molecule(xyz: &str) -> Molecule {
 fn tight() -> Pm7Options {
     Pm7Options {
         p_tol: 1.0e-10,
-        e_tol: 1.0e-11,
+        e_tol: 3.7e-13,
         ..Pm7Options::default()
     }
 }

@@ -9,13 +9,12 @@
 //!
 //! Silicon, sulfur, phosphorus, chlorine and zinc all carry d orbitals in MNDO/d.
 
+mod ev_units;
+use ev_units::{analytic_stress, closed_form_gradient, numerical_gradient};
 use pm7_rs::cell::Cell;
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{
-    analytic_stress, closed_form_gradient, force_constants, numerical_gradient, run_pm7, Atom,
-    Molecule, Pm7Options, Pm7Parameters,
-};
+use pm7_rs::{force_constants, run_pm7, Atom, Molecule, Pm7Options, Pm7Parameters};
 
 fn params() -> Pm7Parameters {
     Pm7Parameters::standard().unwrap()
@@ -214,7 +213,7 @@ fn the_d_path_periodic_force_constants_are_real_and_obey_the_acoustic_sum_rule()
     // The residual measures how well the d-path second derivatives respect translational
     // invariance; it is a property of the integrals, not of the projection.
     assert!(
-        fc.acoustic_residual() < 1.0e-4,
+        fc.acoustic_residual() < 1.0e-4 * pm7_rs::constants::EV_TO_HARTREE,
         "silicon acoustic residual {:.3e} is too large for a correct d-path Hessian",
         fc.acoustic_residual()
     );

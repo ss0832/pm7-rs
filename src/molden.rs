@@ -76,7 +76,7 @@
 //! the crate's eV with **its own** constant, not CODATA's — see [`crate::constants`].
 
 use crate::basis::Basis;
-use crate::constants::{BOHR_TO_ANGSTROM, EV_TO_HARTREE};
+use crate::constants::BOHR_TO_ANGSTROM;
 use crate::error::{Pm7Error, Result};
 use crate::linalg::Matrix;
 use crate::params::Pm7Parameters;
@@ -358,17 +358,14 @@ fn shells(z: u8, params: &Pm7Parameters) -> Result<Vec<(&'static str, usize, f64
     if elem.n_orb == 0 {
         return Ok(Vec::new());
     }
-    let n_sp = crate::mndod::iii(z).max(1) as usize;
-    let mut out = vec![("s", 0usize, elem.zeta_s, n_sp)];
+    // The noble gases' s shell is the next period's, and helium's p shell is a 2p.
+    let n = |shell: usize| crate::overlap_d::npq(z, shell).max(shell as i32) as usize;
+    let mut out = vec![("s", 0usize, elem.zeta_s, n(1))];
     if elem.has_p() {
-        // `n > l` or there is no such orbital: `r^{n-1}` with `n = 1` and `l = 1` is `x/r`, which
-        // is singular at the origin and is not a 1p function, because there is no 1p function.
-        // PM7 gives **helium** a p shell (`zeta_p = 3.657`, `beta_p = -37.04`) as a polarization
-        // function while `iii(2) = 1`, so this is a real case and not a defensive `max`.
-        out.push(("p", 1, elem.zeta_p, n_sp.max(2)));
+        out.push(("p", 1, elem.zeta_p, n(2)));
     }
     if elem.has_d() {
-        out.push(("d", 2, elem.zeta_d, (crate::mndod::iiid(z) as usize).max(3)));
+        out.push(("d", 2, elem.zeta_d, n(3)));
     }
     Ok(out)
 }
@@ -522,9 +519,8 @@ pub fn to_molden(
             out.push_str("[STO]\n");
             for ao in &basis.aos {
                 let elem = params.element(ao.z)?;
-                // Same `n > l` rule as `shells`: helium's p shell is a real case.
-                let n =
-                    (crate::mndod::iii(ao.z).max(1) as usize).max(if ao.orb == 0 { 1 } else { 2 });
+                let shell = if ao.orb == 0 { 1 } else { 2 };
+                let n = crate::overlap_d::npq(ao.z, shell).max(shell as i32);
                 // zeta is Bohr^-1 inside the crate; this section is Angstrom.
                 let zeta = if ao.orb == 0 {
                     elem.zeta_s
@@ -532,10 +528,10 @@ pub fn to_molden(
                     elem.zeta_p
                 } / BOHR_TO_ANGSTROM;
                 let (kx, ky, kz, kr) = match ao.orb {
-                    0 => (0, 0, 0, n as i32 - 1),
-                    1 => (1, 0, 0, n as i32 - 2),
-                    2 => (0, 1, 0, n as i32 - 2),
-                    _ => (0, 0, 1, n as i32 - 2),
+                    0 => (0, 0, 0, n - 1),
+                    1 => (1, 0, 0, n - 2),
+                    2 => (0, 1, 0, n - 2),
+                    _ => (0, 0, 1, n - 2),
                 };
                 let angular = u32::from(ao.orb != 0);
                 writeln!(
@@ -547,7 +543,7 @@ pub fn to_molden(
                     kz,
                     kr,
                     zeta,
-                    molden_sto_norm(n, zeta, angular)
+                    molden_sto_norm(n as usize, zeta, angular)
                 )
                 .ok();
             }
@@ -628,7 +624,7 @@ fn write_channel(
         // No symmetry perception here, so every orbital is labelled `a`. A label is required by
         // the format; inventing an irreducible representation would be worse than declining to.
         writeln!(out, " Sym= {}a", k + 1).ok();
-        writeln!(out, " Ene= {:18.10}", energies[k] * EV_TO_HARTREE).ok();
+        writeln!(out, " Ene= {:18.10}", energies[k]).ok();
         writeln!(out, " Spin= {spin}").ok();
         writeln!(
             out,
@@ -700,7 +696,7 @@ mod tests {
     fn options() -> Pm7Options {
         Pm7Options {
             method: "pm7".parse().unwrap(),
-            e_tol: 1.0e-12,
+            e_tol: 3.7e-14,
             ..Default::default()
         }
     }

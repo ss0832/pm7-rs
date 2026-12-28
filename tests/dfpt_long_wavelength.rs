@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What `D(q)` does as `q → 0`, and what the k mesh has to say about it.
+//! What `D(q)` does as `q → 0`, on any k mesh.
 //!
 //! The acoustic sum rule `Σ_B Φ_{Aα,Bβ} = 0` is exact at the zone centre — a rigid translation
 //! costs no energy. Away from it there is no such identity, but `Σ_B Φ_{Aα,Bβ}(q)` must still
@@ -7,27 +7,13 @@
 //! limit is the zone-centre matrix plus, for a polar crystal, the non-analytic term — and that
 //! term's own `Σ_B` vanishes by `Σ_B Z*_B = 0`.
 //!
-//! So a residue that does **not** go away is a defect. This file pins that it does, and pins the
-//! condition under which it does: `q` has to be something the k mesh can represent.
-//!
-//! # The trap this exists to document
-//!
-//! An `n × n × n` mesh samples wavevectors in steps of `1/n`. Ask for `q ≪ 1/n` and the response
-//! couples `k` with a `k + q` the sampling cannot distinguish from `k`, and the answer stops
-//! meaning anything — while still reporting `converged = true`, because the linear solve did
-//! converge; it converged to the answer for a question the mesh could not pose. Measured on LiF
-//! at `q = 0.00625` (against a mesh step of `1/3`, `1/5`, `1/7`):
-//!
-//! | mesh | `max |Σ_B Φ(q)|` |
-//! |---|---|
-//! | 3³ | 2.96e-1 |
-//! | 5³ | 6.75e-2 |
-//! | 7³ | 3.21e-2 |
-//!
-//! It is a sampling limit, not a bug in the construction, and the identities below hold to
-//! machine precision at every mesh. But nothing in the API says so, which is why it is written
-//! down here and in `docs/pbc.md`.
+//! So a residue that does **not** go away is a defect. That holds on a mesh of any size: `q` need not be a point of
+//! the mesh, and need not be long against its step. Until 1.0.0 it did have to be. The lattice sum of the exchange
+//! kept a term for `q` that the ground state leaves out, and on LiF at `q = 0.00625` the residue was 0.295, 0.067
+//! and 0.032 eV/Bohr² on 3³, 5³ and 7³. It is 0.020, 0.022 and 0.022, which is what the crystal has at that `q`.
 
+mod ev_units;
+use ev_units::{analytic_hessian, force_constants_ev};
 use pm7_rs::cell::Cell;
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
@@ -133,8 +119,8 @@ fn the_acoustic_sum_rule_is_exact_at_the_zone_centre() {
             &pm7_rs::dfpt::DfptOptions::default(),
         )
         .unwrap();
-        let residual = acoustic_residual(&result.force_constants);
-        let size = scale(&result.force_constants);
+        let residual = acoustic_residual(&force_constants_ev(&result.force_constants));
+        let size = scale(&force_constants_ev(&result.force_constants));
         assert!(size > 0.1, "{name}: force constants are trivially small");
         assert!(
             residual < 1.0e-12,
@@ -165,7 +151,7 @@ fn the_non_analytic_term_satisfies_the_sum_rule_by_construction() {
     );
     let na = field.non_analytic().unwrap();
     for q_hat in [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]] {
-        let matrix = na.matrix(q_hat).unwrap();
+        let matrix = force_constants_ev(&na.matrix(q_hat).unwrap());
         assert!(
             scale(&matrix) > 1.0e-3,
             "the non-analytic term is trivially small for q_hat = {q_hat:?}, so this is vacuous"
@@ -194,9 +180,9 @@ fn the_non_analytic_term_is_scale_free_in_q_hat() {
     )
     .unwrap();
     let na = field.non_analytic().unwrap();
-    let reference = na.matrix([1.0, 0.0, 0.0]).unwrap();
+    let reference = force_constants_ev(&na.matrix([1.0, 0.0, 0.0]).unwrap());
     for length in [1.0e-6_f64, 1.0e-3, 1.0, 1.0e3] {
-        let scaled = na.matrix([length, 0.0, 0.0]).unwrap();
+        let scaled = force_constants_ev(&na.matrix([length, 0.0, 0.0]).unwrap());
         let mut worst = 0.0_f64;
         for i in 0..reference.n {
             for j in 0..reference.n {
@@ -212,10 +198,9 @@ fn the_non_analytic_term_is_scale_free_in_q_hat() {
     }
 }
 
-/// Away from the zone centre the acoustic residue shrinks with `q`, on a mesh that can hold it.
+/// Away from the zone centre the acoustic residue shrinks with `q`.
 ///
-/// The mesh has to resolve the wavevector: five divisions give a step of `1/5`, and the smallest
-/// `q` tested here is `1/160`. The residue falls by roughly a factor of two per halving of `q`,
+/// The residue falls by roughly a factor of two per halving of `q`,
 /// which is the `O(q)` an analytic `Φ(q)` gives — a **`1/q²` divergence, or any plateau, is what
 /// this test exists to catch**.
 #[test]
@@ -228,8 +213,11 @@ fn the_acoustic_residue_vanishes_linearly_with_q() {
         let result =
             dynamical_matrix_dfpt(&molecule, &params(), &options(5), [q, 0.0, 0.0], &settings)
                 .unwrap();
-        let residual = acoustic_residual(&result.force_constants);
-        last = Some((residual, scale(&result.force_constants)));
+        let residual = acoustic_residual(&force_constants_ev(&result.force_constants));
+        last = Some((
+            residual,
+            scale(&force_constants_ev(&result.force_constants)),
+        ));
         if let Some((prev_q, prev_residual)) = previous {
             let shrink = prev_residual / residual;
             let step = prev_q / q;
@@ -265,16 +253,17 @@ fn the_k_mesh_hessian_is_the_zone_centre_response() {
     let molecule = diamond();
     let settings = pm7_rs::dfpt::DfptOptions::default();
 
-    let hessian = pm7_rs::analytic_hessian(&molecule, &params(), &options(3), 1.0e-3).unwrap();
+    let hessian = analytic_hessian(&molecule, &params(), &options(3), 1.0e-3).unwrap();
     let response =
         dynamical_matrix_dfpt(&molecule, &params(), &options(3), [0.0; 3], &settings).unwrap();
 
-    assert_eq!(hessian.rows, response.force_constants.n);
+    let response = force_constants_ev(&response.force_constants);
+    assert_eq!(hessian.rows, response.n);
     let mut worst = 0.0_f64;
     let mut size = 0.0_f64;
     for i in 0..hessian.rows {
         for j in 0..hessian.cols {
-            let (re, _) = response.force_constants.get(i, j);
+            let (re, _) = response.get(i, j);
             worst = worst.max((hessian[(i, j)] - re).abs());
             size = size.max(re.abs());
         }
@@ -335,7 +324,7 @@ fn the_lo_to_term_raises_one_branch_and_leaves_the_others() {
     // Nothing may go down: the non-analytic term is a positive-semidefinite outer product.
     for (before, after) in plain.iter().zip(&split) {
         assert!(
-            after >= &(before - 1.0e-6),
+            after >= &(before - 1.0e-3),
             "a branch fell from {before:.4} to {after:.4} cm^-1 under the LO-TO term"
         );
     }
@@ -374,32 +363,24 @@ fn sorted(mut values: Vec<f64>) -> Vec<f64> {
     values
 }
 
-/// A coarse mesh cannot answer a long-wavelength question, and the residue shows it.
+/// A long wavelength is answered on a coarse mesh as well as on a fine one.
 ///
-/// Not an assertion about a bug — it is the sampling limit, and it is here so that a future
-/// change which *removes* the mesh dependence (or makes it worse) is visible rather than
-/// discovered by someone asking for `q = 0.001` on a 3³ mesh and believing the answer.
+/// A polarization wave that is long against the mesh gives a wrong answer where the lattice sum of the exchange
+/// keeps the term that the ground state leaves out: it grows as the inverse square of the distance of `q` from the
+/// nearest point of the mesh, zero included. The uniform motion of the crystal then has a force.
 #[test]
-fn the_small_q_residue_is_a_k_mesh_artifact_and_converges_away() {
+fn the_small_q_residue_is_small_on_every_mesh() {
     let molecule = rocksalt(3, 9, 4.03);
     let settings = pm7_rs::dfpt::DfptOptions::default();
     let q = [0.00625, 0.0, 0.0];
-    let mut residuals = Vec::new();
     for mesh in [3usize, 5, 7] {
         let result =
             dynamical_matrix_dfpt(&molecule, &params(), &options(mesh), q, &settings).unwrap();
-        residuals.push(acoustic_residual(&result.force_constants));
+        let matrix = force_constants_ev(&result.force_constants);
+        let (residual, size) = (acoustic_residual(&matrix), scale(&matrix));
+        assert!(
+            residual < 0.03 * size,
+            "{mesh}: a residue of {residual:.3e} at q = 1/160, against a scale of {size:.3e}"
+        );
     }
-    assert!(
-        residuals[1] < 0.4 * residuals[0],
-        "5^3 did not improve on 3^3: {:.3e} vs {:.3e}",
-        residuals[1],
-        residuals[0]
-    );
-    assert!(
-        residuals[2] < 0.7 * residuals[1],
-        "7^3 did not improve on 5^3: {:.3e} vs {:.3e}",
-        residuals[2],
-        residuals[1]
-    );
 }

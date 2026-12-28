@@ -64,8 +64,17 @@ pub fn budget_bytes(explicit_mb: Option<usize>) -> Option<u64> {
         return Some((mb as u64).saturating_mul(1 << 20));
     }
     if let Ok(s) = std::env::var("PM7_MEM_BUDGET_MB") {
-        if let Ok(mb) = s.trim().parse::<u64>() {
-            return Some(mb.saturating_mul(1 << 20));
+        match s.trim().parse::<u64>() {
+            Ok(mb) => return Some(mb.saturating_mul(1 << 20)),
+            Err(_) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "pm7-rs: warning: PM7_MEM_BUDGET_MB is a whole number of megabytes; \
+                         `{s}` is ignored and the default budget applies"
+                    );
+                });
+            }
         }
     }
     // Default: 80 % of memory available *now*. Unknown platforms retain the previous no-guard
@@ -89,6 +98,123 @@ pub fn parallel_task_limit(
         .map(|budget| (budget / per_task_bytes.max(1)).max(1) as usize)
         .unwrap_or(rayon_limit);
     task_count.min(rayon_limit).min(memory_limit).max(1)
+}
+
+/// Lattice translations no longer than `radius` in a cell of `measure` (length, area or volume), as many
+/// as the ball of that radius holds.
+fn translations_within(radius: f64, dim: usize, measure: f64) -> f64 {
+    let ball = match dim {
+        1 => 2.0 * radius,
+        2 => std::f64::consts::PI * radius.powi(2),
+        _ => 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3),
+    };
+    1.0 + ball / measure
+}
+
+/// How many translations of a k mesh the long-range exchange is written at, see
+/// [`crate::hamiltonian::bvk_images`]: every point of the mesh stands for the images of its class that are
+/// as near as the nearest to within a Bohr. In a supercell much longer than it is wide a whole ring of
+/// images is equally far, so the number grows as the square of the length.
+fn exchange_translations(cell: &crate::cell::Cell, divisions: [usize; 3]) -> f64 {
+    let dim = cell.dim();
+    let (mut points, mut longest) = (1.0, 0.0_f64);
+    for (a, &n) in cell.vectors().iter().zip(&divisions) {
+        points *= n as f64;
+        longest = longest.max(n as f64 * a.norm());
+    }
+    // A class lies up to half the longest side away. The images that are no more than a width `w` further
+    // than the nearest at `s` are in the disc of radius `√(2sw)` across it; the mean over `s`.
+    let width = crate::hamiltonian::IMAGE_SHARE_WIDTH;
+    let across = points * cell.measure().max(1.0e-30) / longest.max(1.0e-30);
+    let ring = match dim {
+        1 => 0.0,
+        2 => 4.0 / 3.0 * (longest * width).sqrt(),
+        _ => 0.5 * std::f64::consts::PI * longest * width,
+    };
+    points * (1.0 + ring / across)
+}
+
+/// [`guard`] for what a cell adds: the images of its atoms and the points of its k mesh.
+///
+/// Both have no bound in the input: a cell of a hundredth of an ångström has 10⁹ images of its one
+/// atom, and a mesh can be asked for with any number.
+pub(crate) fn guard_periodic(
+    n_basis: usize,
+    n_atoms: usize,
+    has_d: bool,
+    cell: &crate::cell::Cell,
+    pbc: &crate::pbc::PbcOptions,
+    explicit_mb: Option<usize>,
+) -> Result<()> {
+    let Some(budget) = budget_bytes(explicit_mb) else {
+        return Ok(());
+    };
+    let dim = cell.dim();
+    // In f64: a saturating estimate, whatever the numbers are.
+    let points: f64 = pbc.kmesh.divisions()[..dim]
+        .iter()
+        .map(|&n| n as f64)
+        .product();
+    let (nao, nat) = (n_basis as f64, n_atoms as f64);
+    // Per k point: complex Fock, density and coefficients. Per translation that the exchange is written
+    // at: the mixing histories of the runs from several starts, measured at 1.2 kB an element, and the
+    // shares of each pair of atoms.
+    let mesh = if points > 1.0 {
+        points * (64.0 * nao * nao + 64.0 * nat * nat)
+            + exchange_translations(cell, pbc.kmesh.divisions())
+                * (1200.0 * nao * nao + 64.0 * nat * nat)
+    } else {
+        0.0
+    };
+    let pairs = |cutoff: f64| {
+        0.5 * nat * nat * translations_within(cutoff, dim, cell.measure().max(1.0e-30))
+    };
+    let listed = std::mem::size_of::<crate::pbc::ImagePair>() as f64;
+    let per_pair = if has_d { 18_000.0 } else { 2_400.0 };
+    let images = listed * pairs(pbc.correction_cutoff) + per_pair * pairs(pbc.short_range_cutoff);
+    let need = mesh + images;
+    if need > budget as f64 {
+        return Err(Pm7Error::InsufficientMemory {
+            needed_mb: (need / (1u64 << 20) as f64).ceil() as u64,
+            budget_mb: budget >> 20,
+            what: if mesh > images {
+                "k mesh"
+            } else {
+                "lattice sum (a cell this small has too many images)"
+            },
+        });
+    }
+    Ok(())
+}
+
+/// [`guard`] for the perturbation solver: every perturbation keeps its operator at every translation, and every
+/// thread the history of the one it is solving. Measured for LiF and diamond with 2 to 8 atoms.
+pub(crate) fn guard_response(
+    n_basis: usize,
+    n_perturbations: usize,
+    n_translations: usize,
+    pbc: &crate::pbc::PbcOptions,
+    unrestricted: bool,
+    explicit_mb: Option<usize>,
+) -> Result<()> {
+    let Some(budget) = budget_bytes(explicit_mb) else {
+        return Ok(());
+    };
+    let spins = if unrestricted { 2.0 } else { 1.0 };
+    let block = 16.0 * (n_basis as f64).powi(2) * spins;
+    let all = n_perturbations as f64;
+    let at_once = rayon::current_num_threads().min(n_perturbations) as f64;
+    let points: f64 = pbc.kmesh.divisions().iter().map(|&n| n as f64).product();
+    let need =
+        block * (n_translations as f64 * (all + 32.0 * at_once) + points * (all + 16.0 * at_once));
+    if need > budget as f64 {
+        return Err(Pm7Error::InsufficientMemory {
+            needed_mb: (need / (1u64 << 20) as f64).ceil() as u64,
+            budget_mb: budget >> 20,
+            what: "perturbation solver",
+        });
+    }
+    Ok(())
 }
 
 /// Guard: if a budget is in effect and the estimate exceeds it, return a clean error.
@@ -207,5 +333,34 @@ mod tests {
         assert!((1..=2).contains(&limited));
         assert_eq!(parallel_task_limit(200 * mib, 20, Some(100)), 1);
         assert_eq!(parallel_task_limit(40 * mib, 0, Some(100)), 0);
+    }
+
+    /// The estimate against the list itself, for meshes of every shape.
+    #[test]
+    fn the_translations_of_a_long_mesh_are_counted() {
+        use crate::math::Vec3;
+        let a = 3.8;
+        let fcc = [
+            Vec3::new(0.0, a, a),
+            Vec3::new(a, 0.0, a),
+            Vec3::new(a, a, 0.0),
+        ];
+        for (vectors, meshes) in [
+            (
+                &fcc[..],
+                vec![[4, 4, 4], [1, 1, 40], [1, 1, 160], [1, 12, 12], [2, 2, 60]],
+            ),
+            (&fcc[..2], vec![[6, 6, 1], [1, 90, 1]]),
+            (&fcc[..1], vec![[50, 1, 1]]),
+        ] {
+            let cell = crate::cell::Cell::new(vectors).unwrap();
+            for n in meshes {
+                let images =
+                    crate::hamiltonian::bvk_images(&cell, &[Vec3::new(0.0, 0.0, 0.0)], n).unwrap();
+                let listed: usize = images.iter().flatten().map(Vec::len).sum();
+                let ratio = exchange_translations(&cell, n) / listed as f64;
+                assert!((0.4..3.0).contains(&ratio), "{n:?}: {listed}, {ratio:.2}");
+            }
+        }
     }
 }

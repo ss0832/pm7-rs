@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Python bindings for the PM7-family native API.
+//!
+//! Arguments and results are in atomic units unless a name says otherwise. `pm7_rs.native` is the
+//! public face: it turns lists into NumPy arrays and gives every quantity named in eV, Debye or
+//! Ångström here a twin in atomic units.
 
-use crate::constants::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM, EV_TO_HARTREE};
+use crate::constants::{
+    ANGSTROM_TO_BOHR, AU_DIPOLE_TO_DEBYE, BOHR_TO_ANGSTROM, EV_TO_HARTREE,
+    HARTREE_PER_BOHR2_TO_EV_PER_ANGSTROM2, HARTREE_TO_EV,
+};
 use crate::gradient::closed_form_gradient;
 use crate::method::Pm7Method;
 use crate::optimizer::{optimize as optimize_geometry, OptOptions};
@@ -13,9 +20,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::str::FromStr;
 
-/// eV/Bohr² → eV/Å² (Hessian, second derivative in length).
-const EV_PER_BOHR2_TO_EV_PER_ANGSTROM2: f64 = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
-
 fn to_py_err(error: crate::error::Pm7Error) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
@@ -26,23 +30,24 @@ fn to_py_err(error: crate::error::Pm7Error) -> PyErr {
 /// none of them behaves exactly as it did before periodic support existed.
 #[derive(Clone, Debug, Default)]
 pub struct PeriodicArgs {
-    /// Lattice vectors as three rows in Ångström, or `None` for a molecule.
+    /// Lattice vectors as three rows in Bohr, or `None` for a molecule.
     pub cell: Option<Vec<Vec<f64>>>,
     /// Which directions are periodic. The periodic ones must come first.
     pub pbc: Option<Vec<bool>>,
     /// Monkhorst–Pack divisions, or `None` for the Γ point.
     pub kpoints: Option<Vec<usize>>,
     pub kpoint_shift: Option<Vec<f64>>,
-    /// `("fermi" | "gauss" | "mp", width_ev, order)`.
+    /// `("fermi" | "gauss" | "mp", width in eV, order)`: `pm7_rs.native` takes the width in Hartree
+    /// and hands over the eV that [`crate::pbc::Smearing`] holds.
     pub smearing: Option<(String, f64, usize)>,
-    /// `"ewald"` (default) or `"mopac"`.
+    /// `"ewald"`, the only mode there is. `"mopac"` is recognized and refused.
     pub pbc_mode: Option<String>,
     /// SCF density-convergence threshold. `None` keeps the default.
     pub scf_tolerance: Option<f64>,
     /// Maximum SCF iterations. `None` keeps the default.
     pub max_scf: Option<usize>,
     /// Operator applications one CPHF orbital-response solve may spend. `None` keeps the default
-    /// (100). A private constant through 0.2.2, which left an ill-conditioned cell with no remedy
+    /// (400). A private constant through 0.2.2, which left an ill-conditioned cell with no remedy
     /// but a different entry point.
     pub cphf_max_iterations: Option<usize>,
     /// `"off"` (default), `"check"` or `"follow"`: whether to ask if the converged SCF solution is
@@ -55,7 +60,7 @@ pub struct PeriodicArgs {
     /// Whether to use DIIS acceleration. `None` keeps the default (on). Rust-CLI-only through
     /// 0.2.2, and the first thing to turn off when an SCF oscillates.
     pub use_diis: Option<bool>,
-    /// A uniform external electric field `[x, y, z]` in **volts/Ångström**, in MOPAC's `FIELD=`
+    /// A uniform external electric field `[x, y, z]` in **atomic units**, in MOPAC's `FIELD=`
     /// convention and sign. See `docs/theory.md`, convention C-1.
     pub field: Option<Vec<f64>>,
     /// `"coordinates"`, `"com"`/`"centre-of-mass"`, or `"charge"`/`"centre-of-charge"`. Only
@@ -69,7 +74,7 @@ fn build_field(args: &PeriodicArgs) -> PyResult<Option<crate::field::ExternalFie
     };
     if components.len() != 3 {
         return Err(PyValueError::new_err(
-            "field must be three components [x, y, z] in volts/Angstrom",
+            "field must be three components [x, y, z] in atomic units (51.4 V/Angstrom)",
         ));
     }
     let field = crate::field::ExternalField::new(components[0], components[1], components[2]);
@@ -113,17 +118,29 @@ fn axis_rotation(args: &PeriodicArgs) -> PyResult<crate::cell::AxisRotation> {
 }
 
 fn build_cell(args: &PeriodicArgs) -> PyResult<Option<crate::cell::Cell>> {
-    let Some(rows) = &args.cell else {
-        if args.kpoints.is_some() {
-            return Err(PyValueError::new_err(
-                "kpoints was given without a cell; k-point sampling needs a periodic lattice",
-            ));
+    let open = args.pbc.as_ref().is_some_and(|p| !p.contains(&true));
+    if args.cell.is_none() || open {
+        // Each of these describes a periodic lattice and would otherwise be dropped in silence.
+        for (name, given) in [
+            ("kpoints", args.kpoints.is_some()),
+            ("kpoint_shift", args.kpoint_shift.is_some()),
+            ("smearing", args.smearing.is_some()),
+            ("pbc_mode", args.pbc_mode.is_some()),
+            ("pbc", args.pbc.is_some() && !open),
+        ] {
+            if given {
+                return Err(PyValueError::new_err(format!(
+                    "{name} was given for a system with no periodic direction; it needs a `cell`"
+                )));
+            }
         }
+    }
+    let Some(rows) = &args.cell else {
         return Ok(None);
     };
     if rows.len() != 3 || rows.iter().any(|r| r.len() != 3) {
         return Err(PyValueError::new_err(
-            "cell must be a 3x3 array of lattice vectors in Angstrom (one row per vector)",
+            "cell must be a 3x3 array of lattice vectors in Bohr (one row per vector)",
         ));
     }
     let pbc = match &args.pbc {
@@ -140,7 +157,7 @@ fn build_cell(args: &PeriodicArgs) -> PyResult<Option<crate::cell::Cell>> {
         [rows[1][0], rows[1][1], rows[1][2]],
         [rows[2][0], rows[2][1], rows[2][2]],
     ];
-    Ok(crate::cell::Cell::from_angstrom_rows_pbc(&as_rows, pbc)
+    Ok(crate::cell::Cell::from_rows_pbc(&as_rows, pbc)
         .map_err(to_py_err)?
         .0)
 }
@@ -165,6 +182,13 @@ fn build_pbc_options(args: &PeriodicArgs) -> PyResult<crate::pbc::PbcOptions> {
                 ))
             }
         };
+        // In the caller's order first, so that a refusal names the caller's axis.
+        let as_given = crate::pbc::KMesh::MonkhorstPack {
+            n: [n[0], n[1], n[2]],
+            shift,
+            gamma_centred: true,
+        };
+        as_given.validate().map_err(to_py_err)?;
         // `kpoints` and `kpoint_shift` are per-lattice-vector, given in the caller's axis order.
         // When `pbc=` reorders the lattice vectors they have to move with them, or a slab along
         // *y* would be sampled densely along the direction it does not repeat in.
@@ -191,8 +215,40 @@ fn build_pbc_options(args: &PeriodicArgs) -> PyResult<crate::pbc::PbcOptions> {
             }
         };
     }
+    if args.kpoint_shift.is_some() && args.kpoints.is_none() {
+        return Err(PyValueError::new_err(
+            "kpoint_shift moves a mesh, and no kpoints were given; pass kpoints=(1, 1, 1) for a \
+             single shifted point",
+        ));
+    }
     o.validate().map_err(to_py_err)?;
     Ok(o)
+}
+
+fn stability_asked(options: &Pm7Options) -> bool {
+    options.stability != crate::stability::ScfStability::Off
+}
+
+/// The `stability` key: what the analysis found about the solution returned. Absent unless it was
+/// asked for, and `None` where there was nothing to analyse (a periodic cell, a system with no
+/// empty orbitals).
+fn add_stability(
+    dict: &Bound<'_, PyDict>,
+    asked: bool,
+    result: &crate::scf::Pm7Result,
+) -> PyResult<()> {
+    if !asked {
+        return Ok(());
+    }
+    let Some(found) = &result.stability else {
+        return dict.set_item("stability", dict.py().None());
+    };
+    let entry = PyDict::new(dict.py());
+    entry.set_item("lowest_ev", found.lowest_ev)?;
+    entry.set_item("lowest_triplet_ev", found.lowest_triplet_ev)?;
+    entry.set_item("unstable", found.unstable)?;
+    entry.set_item("lowered_ev", found.lowered_ev)?;
+    dict.set_item("stability", entry)
 }
 
 fn molecule(
@@ -216,8 +272,7 @@ fn molecule(
         }
         atoms.push(Atom {
             z,
-            position: crate::math::Vec3::new(position[0], position[1], position[2])
-                * ANGSTROM_TO_BOHR,
+            position: crate::math::Vec3::new(position[0], position[1], position[2]),
         });
     }
     Ok(Molecule::new(atoms)
@@ -260,7 +315,7 @@ fn model(
             ));
         }
         options.p_tol = tol;
-        options.e_tol = tol * 1.0e-2;
+        options.e_tol = tol * 1.0e-2 * EV_TO_HARTREE;
     }
     if let Some(n) = periodic.max_scf {
         if n == 0 {
@@ -379,6 +434,9 @@ fn scf_stability(
             dict.set_item("lowest_ev", s.lowest_ev)?;
             dict.set_item("lowest_triplet_ev", s.lowest_triplet_ev)?;
             dict.set_item("unstable", s.unstable)?;
+            // What following gained: the check is of the solution it ended in.
+            let lowered = result.stability.as_ref().and_then(|s| s.lowered_ev);
+            dict.set_item("lowered_ev", lowered)?;
         }
         None => {
             // A periodic cell, an unconverged solve, or nothing to rotate into. Reported as a
@@ -387,6 +445,7 @@ fn scf_stability(
             dict.set_item("lowest_ev", py.None())?;
             dict.set_item("lowest_triplet_ev", py.None())?;
             dict.set_item("unstable", py.None())?;
+            dict.set_item("lowered_ev", py.None())?;
         }
     }
     Ok(dict.into())
@@ -468,10 +527,16 @@ fn single_point(
     )?;
     dict.set_item(
         "dipole_point_charge_debye",
-        vec3(result.dipole.point_charge),
+        vec3(result.dipole.point_charge * AU_DIPOLE_TO_DEBYE),
     )?;
-    dict.set_item("dipole_sp_hybrid_debye", vec3(result.dipole.sp_hybrid))?;
-    dict.set_item("dipole_pd_hybrid_debye", vec3(result.dipole.pd_hybrid))?;
+    dict.set_item(
+        "dipole_sp_hybrid_debye",
+        vec3(result.dipole.sp_hybrid * AU_DIPOLE_TO_DEBYE),
+    )?;
+    dict.set_item(
+        "dipole_pd_hybrid_debye",
+        vec3(result.dipole.pd_hybrid * AU_DIPOLE_TO_DEBYE),
+    )?;
     dict.set_item("dipole_origin_bohr", vec3(result.dipole.origin))?;
     dict.set_item("homo_ev", result.homo_ev)?;
     dict.set_item("lumo_ev", result.lumo_ev)?;
@@ -479,11 +544,13 @@ fn single_point(
     dict.set_item("lumo_ev_beta", result.lumo_ev_beta)?;
     dict.set_item("gap_ev", result.gap_ev())?;
     dict.set_item("orbital_source", result.orbital_source.as_str())?;
-    dict.set_item("mo_energies_ev", result.mo_energies.clone())?;
+    dict.set_item("mo_energies_ev", result.mo_energies_ev())?;
+    dict.set_item("mo_energies_hartree", result.mo_energies.clone())?;
     dict.set_item("n_occ", result.n_occ)?;
     dict.set_item("field_ev", result.field_ev)?;
     dict.set_item("iterations", result.iterations)?;
     dict.set_item("converged", result.converged)?;
+    add_stability(&dict, stability_asked(&options), &result)?;
     add_periodic_keys(&dict, &molecule, &parameters, &options, &result)?;
     Ok(dict.into())
 }
@@ -518,7 +585,8 @@ fn complex_rows(m: &crate::cmatrix::CMatrix) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
 
 /// Is this q the zone centre, where the non-analytic term belongs?
 fn is_zone_centre(q: &[f64]) -> bool {
-    q.iter().all(|c| c.abs() <= 1.0e-12)
+    // A reciprocal-lattice vector is the same wavevector.
+    q.iter().all(|c| (c - c.round()).abs() < 1.0e-9)
 }
 
 /// The LO–TO material constants for a cell, or an error explaining why there are none.
@@ -608,7 +676,8 @@ fn add_periodic_keys(
         return Ok(());
     };
     dict.set_item("periodicity", cell.dim())?;
-    dict.set_item("cell_angstrom", cell.angstrom_rows())?;
+    dict.set_item("cell_angstrom", cell.given_rows_angstrom())?;
+    dict.set_item("cell_bohr", cell.given_rows())?;
     dict.set_item("n_kpoints", result.n_kpoints)?;
     dict.set_item("fermi_ev", result.fermi_ev)?;
     dict.set_item("entropy_ev", result.entropy_ev)?;
@@ -620,71 +689,64 @@ fn add_periodic_keys(
             "volume_angstrom3",
             v * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM,
         )?;
+        dict.set_item("volume_bohr3", v)?;
     }
     if let Some(bands) = &result.band_energies {
-        dict.set_item("band_energies_ev", bands.clone())?;
+        dict.set_item("band_energies_ev", in_ev(bands))?;
+        dict.set_item("band_energies_hartree", bands.clone())?;
+    }
+    // The stress under a field is not implemented, and that is no reason to withhold the energy.
+    if options.active_field().is_some() {
+        return Ok(());
     }
     let stress =
         crate::stress::analytic_stress(molecule, parameters, options, result).map_err(to_py_err)?;
-    // eV/Bohr^dim → eV/Å^dim. The cell measure is a length, an area, or a volume depending on
-    // the periodicity, so the conversion power follows the dimension.
-    let scale = ANGSTROM_TO_BOHR.powi(cell.dim() as i32);
-    let voigt: Vec<f64> = stress.voigt().iter().map(|v| v * scale).collect();
-    let full: Vec<Vec<f64>> = (0..3)
-        .map(|i| (0..3).map(|j| stress.stress.get(i, j) * scale).collect())
-        .collect();
-    dict.set_item("stress_voigt", voigt)?;
-    dict.set_item("stress", full)?;
+    set_stress(dict, &stress.stress, cell.dim())?;
     if let Some(p) = stress.pressure_gpa(molecule) {
         dict.set_item("pressure_gpa", p)?;
+        dict.set_item("pressure_hartree_per_bohr3", stress.pressure())?;
     }
     Ok(())
 }
 
-// Shared driver for gradient/forces: the `sign` is +1 for the energy gradient
-// (dE/dx) and −1 for the force (−dE/dx). Returns (au [Hartree/Bohr], eV/Å, scf hof).
-fn gradient_vectors(
-    numbers: &[u8],
-    positions: &[Vec<f64>],
-    charge: f64,
-    multiplicity: usize,
-    method: &str,
-    reference: &str,
-    periodic: &PeriodicArgs,
+/// A stress, 3x3 and in Voigt order: `stress` and `stress_voigt` in Hartree/Bohr^dim, and the same
+/// two in eV/Å^dim under names that end in the unit.
+///
+/// The measure of the cell is a length, an area or a volume, and the unit follows it.
+fn set_stress(dict: &Bound<'_, PyDict>, stress: &crate::math::Mat3, dim: usize) -> PyResult<()> {
+    let to_ev = HARTREE_TO_EV * ANGSTROM_TO_BOHR.powi(dim as i32);
+    let unit = [
+        "",
+        "ev_per_angstrom",
+        "ev_per_angstrom2",
+        "ev_per_angstrom3",
+    ][dim];
+    let full = mat3_rows(stress);
+    let voigt = stress.to_voigt();
+    dict.set_item(format!("stress_{unit}"), times(&full, to_ev))?;
+    dict.set_item(format!("stress_voigt_{unit}"), voigt.map(|v| v * to_ev))?;
+    dict.set_item("stress", full)?;
+    dict.set_item("stress_voigt", voigt)
+}
+
+/// Shared body of `gradient` and `forces`: `dE/dx` with `sign = 1`, the force with `sign = -1`.
+fn derivative_dict(
+    py: Python<'_>,
+    molecule: &Molecule,
+    parameters: &Pm7Parameters,
+    options: &Pm7Options,
+    name: &str,
     sign: f64,
-) -> PyResult<(f64, Vec<[f64; 3]>, Vec<[f64; 3]>, f64, f64)> {
-    let molecule = molecule(numbers, positions, charge, multiplicity, periodic)?;
-    let (parameters, options) = model(method, charge, multiplicity, reference, periodic)?;
-    let result = closed_form_gradient(&molecule, &parameters, &options).map_err(to_py_err)?;
-    let au: Vec<[f64; 3]> = result
-        .gradient
-        .iter()
-        .map(|v| {
-            [
-                sign * v.x * EV_TO_HARTREE,
-                sign * v.y * EV_TO_HARTREE,
-                sign * v.z * EV_TO_HARTREE,
-            ]
-        })
-        .collect();
-    let ev_ang: Vec<[f64; 3]> = result
-        .gradient
-        .iter()
-        .map(|v| {
-            [
-                sign * v.x * ANGSTROM_TO_BOHR,
-                sign * v.y * ANGSTROM_TO_BOHR,
-                sign * v.z * ANGSTROM_TO_BOHR,
-            ]
-        })
-        .collect();
-    Ok((
-        result.energy_ev,
-        au,
-        ev_ang,
-        result.scf.heat_of_formation_kcal,
-        result.scf.free_energy_ev(),
-    ))
+) -> PyResult<PyObject> {
+    let result = closed_form_gradient(molecule, parameters, options).map_err(to_py_err)?;
+    let dict = PyDict::new(py);
+    dict.set_item("energy_hartree", result.energy_ev * EV_TO_HARTREE)?;
+    dict.set_item("energy_ev", result.energy_ev)?;
+    dict.set_item("free_energy_ev", result.scf.free_energy_ev())?;
+    dict.set_item("heat_of_formation_kcal", result.scf.heat_of_formation_kcal)?;
+    set_derivative(&dict, name, &result.gradient, sign)?;
+    add_stability(&dict, stability_asked(options), &result.scf)?;
+    Ok(dict.into())
 }
 
 #[pyfunction]
@@ -728,24 +790,9 @@ fn gradient(
         field,
         dipole_origin,
     };
-    let (energy_ev, au, ev_ang, hof, free_energy_ev) = gradient_vectors(
-        &numbers,
-        &positions,
-        charge,
-        multiplicity,
-        method,
-        reference,
-        &periodic,
-        1.0,
-    )?;
-    let dict = PyDict::new(py);
-    dict.set_item("energy_hartree", energy_ev * EV_TO_HARTREE)?;
-    dict.set_item("energy_ev", energy_ev)?;
-    dict.set_item("free_energy_ev", free_energy_ev)?;
-    dict.set_item("heat_of_formation_kcal", hof)?;
-    dict.set_item("gradient_hartree_per_bohr", au)?;
-    dict.set_item("gradient_ev_per_angstrom", ev_ang)?;
-    Ok(dict.into())
+    let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
+    let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
+    derivative_dict(py, &molecule, &parameters, &options, "gradient", 1.0)
 }
 
 #[pyfunction]
@@ -789,29 +836,13 @@ fn forces(
         field,
         dipole_origin,
     };
-    // Force = −∂E/∂x.
-    let (energy_ev, au, ev_ang, hof, free_energy_ev) = gradient_vectors(
-        &numbers,
-        &positions,
-        charge,
-        multiplicity,
-        method,
-        reference,
-        &periodic,
-        -1.0,
-    )?;
-    let dict = PyDict::new(py);
-    dict.set_item("energy_hartree", energy_ev * EV_TO_HARTREE)?;
-    dict.set_item("energy_ev", energy_ev)?;
-    dict.set_item("free_energy_ev", free_energy_ev)?;
-    dict.set_item("heat_of_formation_kcal", hof)?;
-    dict.set_item("forces_hartree_per_bohr", au)?;
-    dict.set_item("forces_ev_per_angstrom", ev_ang)?;
-    Ok(dict.into())
+    let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
+    let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
+    derivative_dict(py, &molecule, &parameters, &options, "forces", -1.0)
 }
 
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, method="pm7", reference="auto", cell=None, pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, field=None, dipole_origin=None, relax_cell=false, gtol=None, stress_tol=None, max_iter=None, stability_every=None))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, method="pm7", reference="auto", cell=None, pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, field=None, dipole_origin=None, relax_cell=false, gtol=None, stress_tol=None, max_iter=None, stability_every=None, dandc=None))]
 fn optimize(
     py: Python<'_>,
     numbers: Vec<u8>,
@@ -839,6 +870,7 @@ fn optimize(
     stress_tol: Option<f64>,
     max_iter: Option<usize>,
     stability_every: Option<usize>,
+    dandc: Option<f64>,
 ) -> PyResult<PyObject> {
     let periodic = PeriodicArgs {
         cell,
@@ -858,6 +890,9 @@ fn optimize(
     };
     let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
+    if dandc.is_some() {
+        refuse_what_dandc_ignores(&periodic)?;
+    }
     // None of `OptOptions` was reachable from Python through 0.2.2 -- `gtol`, `max_iter` and the
     // rest were `OptOptions::default()` at both call sites, so a run that needed tighter
     // convergence had no way to ask.
@@ -865,31 +900,44 @@ fn optimize(
     let opt = OptOptions {
         relax_cell,
         gtol: gtol.unwrap_or(defaults.gtol),
-        stress_tol: stress_tol.unwrap_or(defaults.stress_tol),
+        stress_tol: match stress_tol {
+            Some(_) if !relax_cell => return Err(PyValueError::new_err(
+                "stress_tol is the convergence of the lattice, and the cell is not relaxed: set \
+                     relax_cell=True or drop it",
+            )),
+            given => given.unwrap_or(defaults.stress_tol),
+        },
         max_iter: max_iter.unwrap_or(defaults.max_iter),
         // A geometry step changes the orbitals, so a solution that was a minimum at the start can
         // stop being one on the way -- and the optimizer would then converge on a saddle of the
         // wrong surface without saying so. `0` (the default) never checks; `n` checks every `n`th
         // step and switches the run to `Follow` for good once an instability is found.
         stability_every: stability_every.unwrap_or(defaults.stability_every),
+        dandc: dandc.map(|buffer| {
+            let defaults = crate::dandc::DandcOptions::default();
+            crate::dandc::DandcOptions {
+                buffer,
+                max_scf: max_scf.unwrap_or(defaults.max_scf),
+                p_tol: scf_tolerance.unwrap_or(defaults.p_tol),
+                ..defaults
+            }
+        }),
         ..defaults
     };
     let result = optimize_geometry(&molecule, &parameters, &options, &opt).map_err(to_py_err)?;
-    let coordinates: Vec<[f64; 3]> = result
-        .molecule
-        .atoms
-        .iter()
-        .map(|atom| {
-            let position = atom.position * BOHR_TO_ANGSTROM;
-            [position.x, position.y, position.z]
-        })
-        .collect();
     let dict = PyDict::new(py);
-    dict.set_item("positions_angstrom", coordinates)?;
+    let positions: Vec<_> = result.molecule.atoms.iter().map(|a| a.position).collect();
+    set_positions(&dict, &positions)?;
+    dict.set_item("energy_ev", result.energy_ev)?;
     dict.set_item("energy_hartree", result.energy_ev * EV_TO_HARTREE)?;
     dict.set_item("heat_of_formation_kcal", result.heat_of_formation_kcal)?;
     dict.set_item("converged", result.converged)?;
     dict.set_item("iterations", result.iterations)?;
+    let driver = match opt.dandc {
+        None => "exact",
+        Some(_) => "divide-and-conquer",
+    };
+    dict.set_item("driver", driver)?;
     // Populated all along and dropped here, so a caller could not see the path the optimizer took
     // -- not even to plot the energy against the step, which is the first thing anyone does with a
     // stalled optimization.
@@ -898,23 +946,16 @@ fn optimize(
         let entry = PyDict::new(py);
         entry.set_item("energy_ev", step.energy_ev)?;
         entry.set_item("heat_of_formation_kcal", step.heat_of_formation_kcal)?;
-        entry.set_item("max_gradient_ev_per_bohr", step.max_gradient)?;
-        entry.set_item("max_stress", step.max_stress)?;
         entry.set_item(
-            "positions_angstrom",
-            step.positions
-                .iter()
-                .map(|p| {
-                    vec![
-                        p.x * BOHR_TO_ANGSTROM,
-                        p.y * BOHR_TO_ANGSTROM,
-                        p.z * BOHR_TO_ANGSTROM,
-                    ]
-                })
-                .collect::<Vec<_>>(),
+            "max_gradient_ev_per_bohr",
+            step.max_gradient * HARTREE_TO_EV,
         )?;
+        entry.set_item("max_gradient_hartree_per_bohr", step.max_gradient)?;
+        entry.set_item("max_stress", step.max_stress)?;
+        set_positions(&entry, &step.positions)?;
         if let Some(cell) = step.cell {
-            entry.set_item("cell_angstrom", cell.angstrom_rows())?;
+            entry.set_item("cell_angstrom", cell.given_rows_angstrom())?;
+            entry.set_item("cell_bohr", cell.given_rows())?;
         }
         trajectory.append(entry)?;
     }
@@ -923,19 +964,17 @@ fn optimize(
     // say what they are periodic in. Reported in the caller's axis order, so a `pbc=` that
     // reordered the lattice vectors does not leak into the answer.
     if let Some(cell) = result.molecule.cell {
-        // `completed_vectors` fills the open directions with unit normals, which is what extended
-        // XYZ wants: a full 3x3 `Lattice` plus a `pbc` that says which rows are real.
-        let full = cell.completed_vectors().map(|v| {
-            [
-                v.x * BOHR_TO_ANGSTROM,
-                v.y * BOHR_TO_ANGSTROM,
-                v.z * BOHR_TO_ANGSTROM,
-            ]
-        });
-        let rotation = axis_rotation(&periodic)?;
-        dict.set_item("cell_angstrom", rotation.undo(full).map(|r| r.to_vec()))?;
-        dict.set_item("pbc", rotation.undo(cell.periodicity().flags()).to_vec())?;
+        dict.set_item("cell_angstrom", cell.given_rows_angstrom())?;
+        dict.set_item("cell_bohr", cell.given_rows())?;
+        dict.set_item("pbc", cell.given_flags())?;
         dict.set_item("periodicity", cell.dim())?;
+    }
+    if let Some(scf) = &result.scf {
+        add_stability(
+            &dict,
+            stability_asked(&options) || opt.stability_every > 0,
+            scf,
+        )?;
     }
     Ok(dict.into())
 }
@@ -1053,26 +1092,10 @@ fn hessian(
     };
     let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
-    // Analytic Cartesian Hessian in eV/Bohr² (3N × 3N).
     let h = crate::hessian::analytic_hessian(&molecule, &parameters, &options, 1.0e-3)
         .map_err(to_py_err)?;
-    let n = h.rows;
-    let mut au = Vec::with_capacity(n); // Hartree/Bohr²
-    let mut ev_ang = Vec::with_capacity(n); // eV/Å²
-    for i in 0..n {
-        let mut row_au = Vec::with_capacity(n);
-        let mut row_ev = Vec::with_capacity(n);
-        for j in 0..n {
-            let v = h[(i, j)];
-            row_au.push(v * EV_TO_HARTREE);
-            row_ev.push(v * EV_PER_BOHR2_TO_EV_PER_ANGSTROM2);
-        }
-        au.push(row_au);
-        ev_ang.push(row_ev);
-    }
     let dict = PyDict::new(py);
-    dict.set_item("hessian_hartree_per_bohr2", au)?;
-    dict.set_item("hessian_ev_per_angstrom2", ev_ang)?;
+    set_hessian(&dict, &h)?;
     Ok(dict.into())
 }
 
@@ -1136,19 +1159,14 @@ fn stress(
     dict.set_item("energy_hartree", result.energy_ev * EV_TO_HARTREE)?;
     dict.set_item("free_energy_ev", result.scf.free_energy_ev())?;
     dict.set_item("heat_of_formation_kcal", result.scf.heat_of_formation_kcal)?;
-    let forces_ev_ang: Vec<[f64; 3]> = result
-        .gradient
-        .iter()
-        .map(|v| {
-            [
-                -v.x * ANGSTROM_TO_BOHR,
-                -v.y * ANGSTROM_TO_BOHR,
-                -v.z * ANGSTROM_TO_BOHR,
-            ]
-        })
-        .collect();
-    dict.set_item("forces_ev_per_angstrom", forces_ev_ang)?;
+    set_derivative(&dict, "forces", &result.gradient, -1.0)?;
+    add_stability(&dict, stability_asked(&options), &result.scf)?;
     add_periodic_keys(&dict, &molecule, &parameters, &options, &result.scf)?;
+    if !dict.contains("stress")? {
+        // Left out where it cannot be computed. Here it is what was asked for, so say why.
+        crate::stress::analytic_stress(&molecule, &parameters, &options, &result.scf)
+            .map_err(to_py_err)?;
+    }
     Ok(dict.into())
 }
 
@@ -1241,6 +1259,8 @@ fn phonons(
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
     let mut fc = crate::hessian_pbc::force_constants(&molecule, &parameters, &options, repeat)
         .map_err(to_py_err)?;
+    // Before the projection, which leaves nothing of it.
+    let residual = fc.acoustic_residual();
     if acoustic_sum_rule {
         fc.enforce_acoustic_sum_rule();
     }
@@ -1274,7 +1294,7 @@ fn phonons(
             let na = non_analytic_term(
                 &molecule,
                 &parameters,
-                &options,
+                &crate::hessian_pbc::supercell_sampling(&molecule, &options, repeat),
                 &crate::dfpt::DfptOptions::default(),
             )?;
             let mut split: Vec<Option<Vec<f64>>> = Vec::with_capacity(qpoints.len());
@@ -1307,7 +1327,8 @@ fn phonons(
         "lo_to_direction",
         lo_to_direction.clone().map(|d| vec![d[0], d[1], d[2]]),
     )?;
-    dict.set_item("acoustic_residual_ev_per_bohr2", fc.acoustic_residual())?;
+    dict.set_item("acoustic_residual_ev_per_bohr2", residual * HARTREE_TO_EV)?;
+    dict.set_item("acoustic_residual_hartree_per_bohr2", residual)?;
     // Reported back in the caller's axis order: they asked for `supercell=(2, 1, 2)` and should
     // read `[2, 1, 2]`, not the internally reordered triple.
     dict.set_item(
@@ -1383,30 +1404,42 @@ fn band_structure(
                 "each k point needs three fractional components",
             ));
         }
-        path.push([k[0], k[1], k[2]]);
+        path.push(axis_rotation(&periodic)?.apply([k[0], k[1], k[2]]));
     }
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
     let bands = crate::scf_pbc::band_structure(&molecule, &parameters, &options, &path)
         .map_err(to_py_err)?;
     let dict = PyDict::new(py);
     dict.set_item("kpath", kpath)?;
-    dict.set_item("energies_ev", bands.energies)?;
+    dict.set_item("energies_ev", in_ev(&bands.energies))?;
+    dict.set_item("energies_hartree", bands.energies)?;
     if let Some(beta) = bands.energies_beta {
-        dict.set_item("energies_beta_ev", beta)?;
+        dict.set_item("energies_beta_ev", in_ev(&beta))?;
+        dict.set_item("energies_beta_hartree", beta)?;
     }
     dict.set_item("fermi_ev", bands.fermi_ev)?;
     Ok(dict.into())
 }
 
+fn refuse_what_dandc_ignores(periodic: &PeriodicArgs) -> PyResult<()> {
+    if periodic.cphf_max_iterations.is_some() || periodic.dipole_origin.is_some() {
+        return Err(PyValueError::new_err(
+            "divide and conquer solves for no orbital response and reports no dipole: leave out \
+             cphf_max_iterations and dipole_origin",
+        ));
+    }
+    Ok(())
+}
+
 /// Divide-and-conquer single point: energy, forces, and stress for a system too large for the
 /// cubic-scaling SCF.
 ///
-/// `buffer` is the accuracy knob, in **Ångström**. Everything outside a subsystem's buffer reaches
+/// `buffer` is the accuracy knob, in **Bohr**. Everything outside a subsystem's buffer reaches
 /// it only as a monopole, so widening it walks the answer onto the exact SCF — at a cost that
 /// grows with the buffer cubed. Below roughly 300 atoms the ordinary path is both exact and
 /// faster; see `docs/divide_and_conquer.md` for the measured crossover and the accuracy table.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, method="pm7", reference="auto", buffer=8.0, core_size=12, cell=None, pbc=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, field=None, dipole_origin=None))]
+#[pyo3(signature = (numbers, positions, charge=0.0, multiplicity=1, method="pm7", reference="auto", buffer=15.0, core_size=12, cell=None, pbc=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, field=None, dipole_origin=None))]
 #[allow(clippy::too_many_arguments)]
 fn divide_and_conquer(
     py: Python<'_>,
@@ -1445,49 +1478,48 @@ fn divide_and_conquer(
         ..PeriodicArgs::default()
     };
     let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
+    refuse_what_dandc_ignores(&periodic)?;
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
     let dandc = crate::dandc::DandcOptions {
-        buffer: buffer * ANGSTROM_TO_BOHR,
+        buffer,
         core_size,
-        max_scf: max_scf.unwrap_or(200),
-        p_tol: scf_tolerance.unwrap_or(1.0e-6),
+        max_scf: max_scf.unwrap_or(crate::dandc::DandcOptions::default().max_scf),
+        p_tol: scf_tolerance.unwrap_or(crate::dandc::DandcOptions::default().p_tol),
         ..crate::dandc::DandcOptions::default()
     };
     let result =
         crate::dandc::run_dandc(&molecule, &parameters, &options, &dandc).map_err(to_py_err)?;
-    if !result.converged {
-        return Err(PyValueError::new_err(format!(
-            "the divide-and-conquer SCF did not converge after {} iterations (error={:.3e})",
-            result.iterations, result.density_error
-        )));
-    }
     let derivatives = crate::dandc::dandc_derivatives(&molecule, &parameters, &options, &result)
         .map_err(to_py_err)?;
 
     let dict = PyDict::new(py);
     dict.set_item("energy_ev", derivatives.energy_ev)?;
     dict.set_item("energy_hartree", derivatives.energy_ev * EV_TO_HARTREE)?;
-    let forces: Vec<[f64; 3]> = derivatives
-        .gradient
-        .iter()
-        .map(|v| {
-            [
-                -v.x * ANGSTROM_TO_BOHR,
-                -v.y * ANGSTROM_TO_BOHR,
-                -v.z * ANGSTROM_TO_BOHR,
-            ]
-        })
-        .collect();
-    dict.set_item("forces_ev_per_angstrom", forces)?;
+    dict.set_item("free_energy_ev", derivatives.free_energy_ev)?;
+    dict.set_item("entropy_ev", result.entropy_ev)?;
+    dict.set_item(
+        "heat_of_formation_kcal",
+        crate::scf::heat_of_formation_from_total(
+            &molecule,
+            &parameters,
+            &options,
+            derivatives.energy_ev,
+        )
+        .map_err(to_py_err)?,
+    )?;
+    dict.set_item(
+        "charges",
+        crate::dandc::mulliken_charges(&molecule, &parameters, &result.density)
+            .map_err(to_py_err)?,
+    )?;
+    set_derivative(&dict, "forces", &derivatives.gradient, -1.0)?;
     if let Some(stress) = derivatives.stress {
-        let per_a3 = ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR;
-        let voigt = stress.to_voigt();
-        dict.set_item(
-            "stress_voigt",
-            voigt.iter().map(|v| v * per_a3).collect::<Vec<_>>(),
-        )?;
+        // Per unit of the cell's own measure, like every other stress: volume, area or length.
+        let dim = molecule.cell.map(|c| c.dim()).unwrap_or(3);
+        set_stress(&dict, &stress, dim)?;
     }
     dict.set_item("fermi_ev", result.fermi_ev)?;
+    dict.set_item("fermi_beta_ev", result.fermi_beta_ev)?;
     dict.set_item("subsystems", result.subsystems)?;
     dict.set_item("largest_subsystem", result.largest_subsystem)?;
     dict.set_item("iterations", result.iterations)?;
@@ -1549,15 +1581,8 @@ fn orbitals(
     let (labels, atom_index, shells) = ao_labels(&molecule, &basis);
 
     let dict = PyDict::new(py);
-    dict.set_item("mo_energies_ev", result.mo_energies.clone())?;
-    dict.set_item(
-        "mo_energies_hartree",
-        result
-            .mo_energies
-            .iter()
-            .map(|e| e * EV_TO_HARTREE)
-            .collect::<Vec<_>>(),
-    )?;
+    dict.set_item("mo_energies_ev", result.mo_energies_ev())?;
+    dict.set_item("mo_energies_hartree", result.mo_energies.clone())?;
     dict.set_item("mo_coefficients", rows(&result.mo_coeff))?;
     dict.set_item("occupations", result.occupations())?;
     dict.set_item("n_occ", result.n_occ)?;
@@ -1571,11 +1596,8 @@ fn orbitals(
     dict.set_item("unrestricted", result.unrestricted)?;
     dict.set_item("spin_squared", result.spin_squared())?;
     if let Some(eps) = &result.mo_energies_beta {
-        dict.set_item("mo_energies_beta_ev", eps.clone())?;
-        dict.set_item(
-            "mo_energies_beta_hartree",
-            eps.iter().map(|e| e * EV_TO_HARTREE).collect::<Vec<_>>(),
-        )?;
+        dict.set_item("mo_energies_beta_ev", result.mo_energies_beta_ev())?;
+        dict.set_item("mo_energies_beta_hartree", eps.clone())?;
     }
     if let Some(c) = &result.mo_coeff_beta {
         dict.set_item("mo_coefficients_beta", rows(c))?;
@@ -1593,6 +1615,7 @@ fn orbitals(
     dict.set_item("fermi_ev", result.fermi_ev)?;
     dict.set_item("entropy_ev", result.entropy_ev)?;
     dict.set_item("n_kpoints", result.n_kpoints)?;
+    add_stability(&dict, stability_asked(&options), &result)?;
     Ok(dict.into())
 }
 
@@ -1685,6 +1708,8 @@ fn dfpt(
     let mut cartesian = Vec::with_capacity(qpoints.len());
     let mut lo_to: Vec<Option<Vec<f64>>> = Vec::with_capacity(qpoints.len());
     let mut force_constants = Vec::with_capacity(qpoints.len());
+    let mut force_constants_ev = Vec::with_capacity(qpoints.len());
+    let mut responses = Vec::new();
     let mut iterations = 0usize;
     let mut converged = true;
     let mut residual = 0.0_f64;
@@ -1716,7 +1741,17 @@ fn dfpt(
             ),
             _ => None,
         });
-        force_constants.push(complex_rows(&result.force_constants));
+        let (real, imag) = complex_rows(&result.force_constants);
+        force_constants_ev.push((in_ev(&real), in_ev(&imag)));
+        force_constants.push((real, imag));
+        if let Some(density) = &result.response {
+            responses.push(
+                density
+                    .iter()
+                    .map(|per_k| per_k.iter().map(complex_rows).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            );
+        }
         iterations = iterations.max(result.iterations);
         converged &= result.converged;
         residual = residual.max(result.residual);
@@ -1738,7 +1773,11 @@ fn dfpt(
         "lo_to_direction",
         lo_to_direction.map(|d| vec![d[0], d[1], d[2]]),
     )?;
-    dict.set_item("force_constants_ev_per_bohr2", force_constants)?;
+    dict.set_item("force_constants_ev_per_bohr2", force_constants_ev)?;
+    dict.set_item("force_constants_hartree_per_bohr2", force_constants)?;
+    if keep_response {
+        dict.set_item("first_order_density", responses)?;
+    }
     dict.set_item("iterations", iterations)?;
     dict.set_item("converged", converged)?;
     dict.set_item("residual", residual)?;
@@ -2088,6 +2127,7 @@ fn finite_field(
     .map_err(to_py_err)?;
 
     let dict = PyDict::new(py);
+    // The field is in atomic units, as the argument is.
     dict.set_item("energy_ev", out.energy_ev)?;
     dict.set_item("enthalpy_ev", out.enthalpy_ev)?;
     dict.set_item("field", vec3_list(out.field))?;
@@ -2139,7 +2179,7 @@ fn parse_long_range(value: Option<&str>) -> PyResult<crate::dfpt::LongRange> {
 /// infer: doubling the vacuum must not change `eps`. The conversion carries the depolarization
 /// factor of the assumed body rather than being a division; see `docs/pbc.md`.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, cell, slab_thickness=None, wire_cross_section=None, charge=0.0, multiplicity=1, method="pm7", reference="auto", pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, dfpt_tolerance=None, dfpt_max_iterations=None, dfpt_mixing=None))]
+#[pyo3(signature = (numbers, positions, cell, slab_thickness=None, wire_cross_section=None, charge=0.0, multiplicity=1, method="pm7", reference="auto", pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, dfpt_tolerance=None, dfpt_max_iterations=None, dfpt_mixing=None, field=None))]
 #[allow(clippy::too_many_arguments)]
 fn dielectric_with_extent(
     py: Python<'_>,
@@ -2166,6 +2206,7 @@ fn dielectric_with_extent(
     dfpt_tolerance: Option<f64>,
     dfpt_max_iterations: Option<usize>,
     dfpt_mixing: Option<f64>,
+    field: Option<Vec<f64>>,
 ) -> PyResult<PyObject> {
     let extent =
         match (slab_thickness, wire_cross_section) {
@@ -2196,7 +2237,7 @@ fn dielectric_with_extent(
         stability,
         exchange_cutoff,
         use_diis,
-        field: None,
+        field,
         dipole_origin: None,
     };
     let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
@@ -2248,7 +2289,7 @@ fn dielectric_with_extent(
 /// systematically low because the minimal valence basis has no polarization functions -- see
 /// docs/fidelity.md, which carries the measured numbers.
 #[pyfunction]
-#[pyo3(signature = (numbers, positions, cell, charge=0.0, multiplicity=1, method="pm7", reference="auto", pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, dfpt_tolerance=None, dfpt_max_iterations=None, dfpt_mixing=None, lo_to_direction=None, long_range=None, keep_response=false))]
+#[pyo3(signature = (numbers, positions, cell, charge=0.0, multiplicity=1, method="pm7", reference="auto", pbc=None, kpoints=None, kpoint_shift=None, smearing=None, pbc_mode=None, scf_tolerance=None, max_scf=None, cphf_max_iterations=None, stability=None, exchange_cutoff=None, use_diis=None, dfpt_tolerance=None, dfpt_max_iterations=None, dfpt_mixing=None, lo_to_direction=None, long_range=None, keep_response=false, field=None))]
 #[allow(clippy::too_many_arguments)]
 fn born_charges(
     py: Python<'_>,
@@ -2276,6 +2317,7 @@ fn born_charges(
     lo_to_direction: Option<Vec<f64>>,
     long_range: Option<String>,
     keep_response: bool,
+    field: Option<Vec<f64>>,
 ) -> PyResult<PyObject> {
     let periodic = PeriodicArgs {
         cell: Some(cell),
@@ -2290,7 +2332,7 @@ fn born_charges(
         stability,
         exchange_cutoff,
         use_diis,
-        field: None,
+        field,
         dipole_origin: None,
     };
     let molecule = molecule(&numbers, &positions, charge, multiplicity, &periodic)?;
@@ -2302,7 +2344,12 @@ fn born_charges(
     let (parameters, options) = model(method, charge, multiplicity, reference, &periodic)?;
     let mut dfpt_options = dfpt_settings(dfpt_tolerance, dfpt_max_iterations, dfpt_mixing);
     dfpt_options.long_range = parse_long_range(long_range.as_deref())?;
-    dfpt_options.keep_response = keep_response;
+    if keep_response {
+        return Err(PyValueError::new_err(
+            "born_charges solves for a field, and does not hand its first-order density back; \
+             `keep_response` belongs to `dfpt`",
+        ));
+    }
     let result = crate::dfpt::born_and_dielectric(&molecule, &parameters, &options, &dfpt_options)
         .map_err(to_py_err)?;
 
@@ -2318,13 +2365,17 @@ fn born_charges(
     dict.set_item("iterations", result.iterations)?;
     dict.set_item("converged", result.converged)?;
     dict.set_item("residual", result.residual)?;
-    // LO–TO is 3-D only and needs a direction, so it is present only when both hold. Reporting
-    // `None` rather than raising keeps the common 1-D/2-D case from needing a try/except.
+    // LO–TO needs a direction; without one the key is `None`.
     match (result.non_analytic(), lo_to_direction) {
         (Ok(na), Some(q)) if q.len() == 3 => {
             let matrix = na.matrix([q[0], q[1], q[2]]).map_err(to_py_err)?;
             dict.set_item("lo_to_direction", vec![q[0], q[1], q[2]])?;
-            dict.set_item("lo_to_force_constants_ev_per_bohr2", complex_rows(&matrix))?;
+            let (real, imag) = complex_rows(&matrix);
+            dict.set_item(
+                "lo_to_force_constants_ev_per_bohr2",
+                (in_ev(&real), in_ev(&imag)),
+            )?;
+            dict.set_item("lo_to_force_constants_hartree_per_bohr2", (real, imag))?;
         }
         (_, Some(q)) if q.len() != 3 => {
             return Err(PyValueError::new_err(
@@ -2333,6 +2384,7 @@ fn born_charges(
         }
         _ => {
             dict.set_item("lo_to_force_constants_ev_per_bohr2", py.None())?;
+            dict.set_item("lo_to_force_constants_hartree_per_bohr2", py.None())?;
         }
     }
     Ok(dict.into())
@@ -2460,6 +2512,15 @@ fn vibrations(
     use_diis: Option<bool>,
     projection: Option<String>,
 ) -> PyResult<PyObject> {
+    if !step.is_finite() {
+        return Err(PyValueError::new_err("step must be a finite number"));
+    }
+    if orbital_response && cell.is_some() {
+        return Err(PyValueError::new_err(
+            "orbital_response is the response of a molecule's orbitals, and a periodic cell has none to \
+             return: leave it out",
+        ));
+    }
     let periodic = PeriodicArgs {
         cell,
         pbc,
@@ -2488,8 +2549,7 @@ fn vibrations(
             crate::ir::ir_spectrum_projected(&molecule, &parameters, &options, step, projection)
                 .map_err(to_py_err)?;
         if hessian {
-            dict.set_item("hessian_ev_per_angstrom2", scaled_rows(&spectrum.hessian))?;
-            dict.set_item("hessian_hartree_per_bohr2", hartree_rows(&spectrum.hessian))?;
+            set_hessian(&dict, &spectrum.hessian)?;
         }
         if frequencies {
             dict.set_item("frequencies_cm", spectrum.frequencies_cm.clone())?;
@@ -2527,14 +2587,20 @@ fn vibrations(
             crate::hessian::analytic_hessian_with(&molecule, &parameters, &options, step, &request)
                 .map_err(to_py_err)?;
         if hessian {
-            dict.set_item("hessian_ev_per_angstrom2", scaled_rows(&solved.hessian))?;
-            dict.set_item("hessian_hartree_per_bohr2", hartree_rows(&solved.hessian))?;
+            set_hessian(&dict, &solved.hessian)?;
         }
         if frequencies || modes {
-            let out = crate::hessian::vibrational_modes_projected(
+            crate::hessian::warn_away_from_a_stationary_point(
+                &molecule,
+                &parameters,
+                &options,
+                &solved.scf,
+            );
+            let out = crate::hessian::vibrational_modes_in_field(
                 &molecule,
                 solved.hessian.clone(),
                 projection,
+                options.active_field(),
             )
             .map_err(to_py_err)?;
             if frequencies {
@@ -2588,20 +2654,46 @@ fn add_response(
     Ok(())
 }
 
-fn scaled_rows(m: &crate::linalg::Matrix) -> Vec<Vec<f64>> {
-    (0..m.rows)
-        .map(|i| {
-            (0..m.cols)
-                .map(|j| m[(i, j)] * EV_PER_BOHR2_TO_EV_PER_ANGSTROM2)
-                .collect()
-        })
-        .collect()
+fn times(rows: &[Vec<f64>], factor: f64) -> Vec<Vec<f64>> {
+    let row = |r: &Vec<f64>| r.iter().map(|v| v * factor).collect();
+    rows.iter().map(row).collect()
 }
 
-fn hartree_rows(m: &crate::linalg::Matrix) -> Vec<Vec<f64>> {
-    (0..m.rows)
-        .map(|i| (0..m.cols).map(|j| m[(i, j)] * EV_TO_HARTREE).collect())
-        .collect()
+/// Rows in Hartree (per whatever they are per) as rows in eV.
+fn in_ev(rows: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    times(rows, HARTREE_TO_EV)
+}
+
+/// A Hessian in Hartree/Bohr², under a name with that unit and under one with eV/Å².
+fn set_hessian(dict: &Bound<'_, PyDict>, hessian: &crate::linalg::Matrix) -> PyResult<()> {
+    let au = rows(hessian);
+    dict.set_item(
+        "hessian_ev_per_angstrom2",
+        times(&au, HARTREE_PER_BOHR2_TO_EV_PER_ANGSTROM2),
+    )?;
+    dict.set_item("hessian_hartree_per_bohr2", au)
+}
+
+/// `sign * gradient`, given in Hartree/Bohr, under `name` with that unit and with eV/Å.
+fn set_derivative(
+    dict: &Bound<'_, PyDict>,
+    name: &str,
+    gradient: &[crate::math::Vec3],
+    sign: f64,
+) -> PyResult<()> {
+    let au: Vec<Vec<f64>> = gradient.iter().map(|v| vec3_list(*v * sign)).collect();
+    dict.set_item(
+        format!("{name}_ev_per_angstrom"),
+        times(&au, HARTREE_TO_EV * ANGSTROM_TO_BOHR),
+    )?;
+    dict.set_item(format!("{name}_hartree_per_bohr"), au)
+}
+
+/// Coordinates in Bohr, under `positions_bohr` and, converted, `positions_angstrom`.
+fn set_positions(dict: &Bound<'_, PyDict>, positions: &[crate::math::Vec3]) -> PyResult<()> {
+    let bohr: Vec<Vec<f64>> = positions.iter().map(|p| vec3_list(*p)).collect();
+    dict.set_item("positions_angstrom", times(&bohr, BOHR_TO_ANGSTROM))?;
+    dict.set_item("positions_bohr", bohr)
 }
 
 #[pymodule]

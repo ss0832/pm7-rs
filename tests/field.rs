@@ -12,12 +12,15 @@
 //!    and the analytic Hessian against a numerical one, both under a field.
 //! 4. **Bit identity** — a zero field must change nothing at all.
 
-use pm7_rs::constants::{ANGSTROM_TO_BOHR, AU_DIPOLE_TO_DEBYE, EV_TO_KCAL};
+mod ev_units;
+use ev_units::{
+    analytic_gradient, analytic_hessian, closed_form_gradient, numerical_gradient,
+    numerical_hessian,
+};
+use pm7_rs::constants::{ANGSTROM_TO_BOHR, EV_TO_KCAL};
 use pm7_rs::math::Vec3;
 use pm7_rs::{
-    analytic_gradient, analytic_hessian, closed_form_gradient, numerical_gradient,
-    numerical_hessian, run_pm7, Atom, Cell, ExternalField, Molecule, Pm7Options, Pm7Parameters,
-    ScfReference,
+    run_pm7, Atom, Cell, ExternalField, Molecule, Pm7Options, Pm7Parameters, ScfReference,
 };
 
 fn params() -> Pm7Parameters {
@@ -64,7 +67,7 @@ fn methyl() -> Molecule {
 
 fn tight(field: Option<ExternalField>) -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 800,
         field,
@@ -90,7 +93,7 @@ fn the_field_energy_matches_mopac() {
         zero.heat_of_formation_kcal
     );
 
-    let field = ExternalField::new(0.5, 0.0, 0.0);
+    let field = ExternalField::from_volts_per_angstrom(0.5, 0.0, 0.0);
     let out = run_pm7(&water(), &p, &tight(Some(field))).unwrap();
     assert!(
         (out.heat_of_formation_kcal - MOPAC_WATER_FIELD_HOF).abs() < 1.0e-4,
@@ -107,12 +110,10 @@ fn the_field_energy_matches_mopac() {
 #[test]
 fn the_field_energy_is_the_field_contracted_with_its_conjugate_dipole() {
     let p = params();
-    let field = ExternalField::new(0.4, -0.3, 0.2);
+    let field = ExternalField::from_volts_per_angstrom(0.4, -0.3, 0.2);
     for molecule in [water(), hydrogen_sulfide()] {
         let out = run_pm7(&molecule, &p, &tight(Some(field))).unwrap();
-        let expected = field
-            .internal()
-            .dot(out.dipole.field_conjugate() * (1.0 / AU_DIPOLE_TO_DEBYE));
+        let expected = field.internal().dot(out.dipole.field_conjugate());
         let reported = out.field_ev.expect("a field was applied");
         assert!(
             (reported - expected).abs() < 1.0e-12,
@@ -134,7 +135,7 @@ fn a_zero_field_changes_nothing_at_all() {
         options.reference = ScfReference::Unrestricted;
         let without = run_pm7(&molecule, &p, &options).unwrap();
 
-        options.field = Some(ExternalField::new(0.0, 0.0, 0.0));
+        options.field = Some(ExternalField::from_volts_per_angstrom(0.0, 0.0, 0.0));
         let with = run_pm7(&molecule, &p, &options).unwrap();
 
         assert_eq!(
@@ -168,7 +169,7 @@ fn a_zero_field_changes_nothing_at_all() {
 #[test]
 fn the_field_gradient_matches_a_full_scf_finite_difference() {
     let p = params();
-    let field = ExternalField::new(0.5, -0.25, 0.1);
+    let field = ExternalField::from_volts_per_angstrom(0.5, -0.25, 0.1);
     for molecule in [water(), hydrogen_sulfide()] {
         let options = tight(Some(field));
         let closed = closed_form_gradient(&molecule, &p, &options).unwrap();
@@ -191,7 +192,7 @@ fn the_field_gradient_matches_a_full_scf_finite_difference() {
 #[test]
 fn the_two_gradient_routes_agree_under_a_field() {
     let p = params();
-    let options = tight(Some(ExternalField::new(0.3, 0.2, -0.4)));
+    let options = tight(Some(ExternalField::from_volts_per_angstrom(0.3, 0.2, -0.4)));
     let closed = closed_form_gradient(&water(), &p, &options).unwrap();
     let differentiated = analytic_gradient(&water(), &p, &options, 5.0e-4).unwrap();
     for (a, b) in closed.gradient.iter().zip(&differentiated.gradient) {
@@ -215,7 +216,7 @@ fn the_two_gradient_routes_agree_under_a_field() {
 #[test]
 fn the_field_hessian_matches_finite_differences() {
     let p = params();
-    let field = ExternalField::new(0.5, 0.0, -0.3);
+    let field = ExternalField::from_volts_per_angstrom(0.5, 0.0, -0.3);
     for (name, molecule) in [("water", water()), ("h2s", hydrogen_sulfide())] {
         let options = tight(Some(field));
         let analytic = analytic_hessian(&molecule, &p, &options, 1.0e-3).unwrap();
@@ -235,7 +236,7 @@ fn the_field_hessian_matches_finite_differences() {
 #[test]
 fn the_field_hessian_matches_finite_differences_for_an_open_shell() {
     let p = params();
-    let mut options = tight(Some(ExternalField::new(0.4, 0.0, 0.0)));
+    let mut options = tight(Some(ExternalField::from_volts_per_angstrom(0.4, 0.0, 0.0)));
     options.multiplicity = 2;
     options.reference = ScfReference::Unrestricted;
     let analytic = analytic_hessian(&methyl(), &p, &options, 1.0e-3).unwrap();
@@ -283,18 +284,15 @@ fn the_energy_derivative_with_respect_to_the_field_is_the_conjugate_dipole() {
             // dE/dF in eV per (V/Angstrom); the conjugate dipole in the same units is
             // `mu[e.Bohr] * a0`.
             let derivative = (ep.total_ev - em.total_ev) / (2.0 * h);
-            let conjugate = zero.dipole.field_conjugate().get(axis) / AU_DIPOLE_TO_DEBYE
-                * pm7_rs::constants::PM7_A0;
+            let conjugate = zero.dipole.field_conjugate().get(axis) * pm7_rs::constants::PM7_A0;
             assert!(
                 (derivative - conjugate).abs() < 1.0e-6,
                 "{name} axis {axis}: dE/dF {derivative} vs conjugate dipole {conjugate}"
             );
 
             if name == "h2s" {
-                let full =
-                    zero.dipole.total().get(axis) / AU_DIPOLE_TO_DEBYE * pm7_rs::constants::PM7_A0;
-                let gap = zero.dipole.pd_hybrid.get(axis) / AU_DIPOLE_TO_DEBYE
-                    * pm7_rs::constants::PM7_A0;
+                let full = zero.dipole.total().get(axis) * pm7_rs::constants::PM7_A0;
+                let gap = zero.dipole.pd_hybrid.get(axis) * pm7_rs::constants::PM7_A0;
                 assert!(
                     ((full - derivative) - gap).abs() < 1.0e-6,
                     "the full-dipole discrepancy must be exactly the p-d term"
@@ -312,13 +310,21 @@ fn a_field_along_a_periodic_direction_is_refused() {
     let chain = Molecule::new(vec![at(1, 0.0, 0.0, 0.0), at(9, 0.93, 0.0, 0.0)])
         .with_cell(Cell::new(&[Vec3::new(a, 0.0, 0.0)]).unwrap());
 
-    let along = run_pm7(&chain, &p, &tight(Some(ExternalField::new(0.2, 0.0, 0.0))));
+    let along = run_pm7(
+        &chain,
+        &p,
+        &tight(Some(ExternalField::from_volts_per_angstrom(0.2, 0.0, 0.0))),
+    );
     let message = along.unwrap_err().to_string();
     assert!(message.contains("unbounded"), "{message}");
-    assert!(message.contains("dfpt"), "{message}");
+    assert!(message.contains("born_and_dielectric"), "{message}");
 
     // Across the chain the potential is bounded and the calculation is ordinary.
-    let across = run_pm7(&chain, &p, &tight(Some(ExternalField::new(0.0, 0.2, 0.0))));
+    let across = run_pm7(
+        &chain,
+        &p,
+        &tight(Some(ExternalField::from_volts_per_angstrom(0.0, 0.2, 0.0))),
+    );
     assert!(across.is_ok(), "{:?}", across.err());
 }
 
@@ -327,7 +333,7 @@ fn a_field_along_a_periodic_direction_is_refused() {
 #[test]
 fn the_field_enters_the_heat_of_formation_once() {
     let p = params();
-    let field = ExternalField::new(0.5, 0.0, 0.0);
+    let field = ExternalField::from_volts_per_angstrom(0.5, 0.0, 0.0);
     let zero = run_pm7(&water(), &p, &tight(None)).unwrap();
     let out = run_pm7(&water(), &p, &tight(Some(field))).unwrap();
     let difference_kcal = (out.total_ev - zero.total_ev) * EV_TO_KCAL;

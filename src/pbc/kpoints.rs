@@ -16,6 +16,7 @@
 use crate::cell::Cell;
 use crate::error::{Pm7Error, Result};
 use crate::math::Vec3;
+use std::array::from_fn;
 
 /// One sampling point of the Brillouin zone.
 #[derive(Clone, Copy, Debug)]
@@ -60,9 +61,25 @@ pub enum KMesh {
         shift: [f64; 3],
         gamma_centred: bool,
     },
-    /// An explicit list of fractional k points with weights (renormalized on use). Used for band
-    /// structures along a path, and to pin a mesh in a test.
+    /// An explicit list of fractional k points with weights (renormalized on use).
+    ///
+    /// The list has to **be** a uniform mesh, written out: all of it, or with `k` and `−k` folded
+    /// onto one point of twice the weight. The exchange of this method is not local in `k` — it is
+    /// summed over the Born–von Kármán cell the mesh stands for — so a list that is no mesh has no
+    /// energy to compute, and is refused. For bands along a path use
+    /// [`crate::scf_pbc::band_structure`], which samples a mesh and diagonalizes on the path.
     Explicit(Vec<([f64; 3], f64)>),
+}
+
+/// The most points a mesh may have. No calculation gets near it: it keeps the products of the
+/// divisions, and the indices made of them, far from the ends of their types.
+pub(crate) const MAX_POINTS: usize = 1 << 24;
+
+/// The points of a mesh with these divisions, or `None` beyond [`MAX_POINTS`].
+pub(crate) fn mesh_size(n: [usize; 3]) -> Option<usize> {
+    n[0].checked_mul(n[1])?
+        .checked_mul(n[2])
+        .filter(|&total| total <= MAX_POINTS)
 }
 
 impl KMesh {
@@ -75,11 +92,31 @@ impl KMesh {
         }
     }
 
-    /// Mesh subdivisions along each direction (1 for Γ / an explicit list).
+    /// Mesh subdivisions along each direction: 1 for Γ, and those of the mesh an explicit list
+    /// writes out (1 for a list that writes out none, which [`Self::validate`] refuses).
     pub fn divisions(&self) -> [usize; 3] {
         match self {
-            KMesh::Gamma | KMesh::Explicit(_) => [1, 1, 1],
+            KMesh::Gamma => [1, 1, 1],
             KMesh::MonkhorstPack { n, .. } => *n,
+            KMesh::Explicit(list) => match uniform_mesh(list) {
+                Some(KMesh::MonkhorstPack { n, .. }) => n,
+                _ => [1, 1, 1],
+            },
+        }
+    }
+
+    /// Fractional coordinate of point `i` along `axis`, in the mesh's own order.
+    pub(crate) fn point_along(&self, axis: usize, i: usize) -> f64 {
+        match self {
+            KMesh::Gamma => 0.0,
+            KMesh::MonkhorstPack {
+                n,
+                shift,
+                gamma_centred,
+            } => mesh_point(i, n[axis], shift[axis], *gamma_centred),
+            KMesh::Explicit(list) => {
+                uniform_mesh(list).map_or(0.0, |mesh| mesh.point_along(axis, i))
+            }
         }
     }
 
@@ -91,6 +128,12 @@ impl KMesh {
                     return Err(Pm7Error::InvalidInput(
                         "Monkhorst-Pack divisions must be >= 1".into(),
                     ));
+                }
+                if mesh_size(*n).is_none() {
+                    return Err(Pm7Error::InvalidInput(format!(
+                        "a {}x{}x{} k mesh has more than the {MAX_POINTS} points a mesh can have",
+                        n[0], n[1], n[2]
+                    )));
                 }
                 if shift.iter().any(|s| !s.is_finite()) {
                     return Err(Pm7Error::InvalidInput(
@@ -113,17 +156,8 @@ impl KMesh {
                 // HF chain at `shift = 0.25`, unchanged after 2000 iterations and unaffected by
                 // smearing, in a system with a 19 eV gap). That reads like a convergence problem
                 // and is really an unrepresentable request.
-                for (d, s) in shift.iter().enumerate() {
-                    let doubled = 2.0 * s;
-                    if (doubled - doubled.round()).abs() > 1.0e-12 {
-                        return Err(Pm7Error::InvalidInput(format!(
-                            "k-point shift {s} along direction {d} is not supported: only 0 and \
-                             0.5 (in units of the mesh spacing) give a set closed under k -> -k, \
-                             which the real-part density assembly and the Born-von Karman \
-                             exchange both require. An unsupported shift stalls the SCF rather \
-                             than converging to a wrong answer."
-                        )));
-                    }
+                if let Some(d) = shift.iter().position(|&s| !keeps_the_mesh_closed(s)) {
+                    return Err(unsupported_shift(shift[d], d));
                 }
                 Ok(())
             }
@@ -146,6 +180,15 @@ impl KMesh {
                         "explicit k-point weights must not sum to zero".into(),
                     ));
                 }
+                if uniform_mesh(list).is_none() {
+                    return Err(Pm7Error::InvalidInput(
+                        "the explicit k points are not a uniform mesh with equal weights (counting \
+                         k and -k together). The exchange is summed over the Born-von Karman cell \
+                         of a mesh, so no other list defines an energy. Use a Monkhorst-Pack mesh, \
+                         and `band_structure` for the bands along a path"
+                            .into(),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -153,8 +196,8 @@ impl KMesh {
 
     /// Expand into the irreducible (time-reversal folded) set for `cell`.
     ///
-    /// Mesh divisions along a **non-periodic** direction are forced to 1: sampling a direction
-    /// that has no reciprocal lattice would silently duplicate the same calculation.
+    /// Mesh divisions along a **non-periodic** direction are taken as 1: there is no reciprocal lattice to
+    /// divide. A calculation asked for more there is refused before it gets here.
     pub fn expand(&self, cell: &Cell) -> Result<KPointSet> {
         self.expand_impl(cell, true)
     }
@@ -174,22 +217,62 @@ impl KMesh {
         self.expand_impl(cell, false)
     }
 
+    /// Refuse a mesh that divides or shifts a direction `cell` does not repeat along.
+    pub(crate) fn fits(&self, cell: &Cell) -> Result<()> {
+        let dim = cell.dim();
+        if let KMesh::MonkhorstPack { n, shift, .. } = self {
+            let odd = (0..dim).find(|&k| shift[k].is_finite() && !keeps_the_mesh_closed(shift[k]));
+            if let Some(axis) = odd {
+                return Err(unsupported_shift(shift[axis], cell.given_axis(axis)));
+            }
+            if let Some(axis) = (dim..3).find(|&k| n[k] != 1) {
+                return Err(Pm7Error::InvalidInput(format!(
+                    "{} k points along axis {} have no meaning: this cell has {dim} periodic \
+                     direction(s) and is not periodic along that one. Use 1 there",
+                    n[axis],
+                    cell.given_axis(axis)
+                )));
+            }
+            if let Some(axis) = (dim..3).find(|&k| shift[k] != 0.0) {
+                return Err(Pm7Error::InvalidInput(format!(
+                    "a k-point shift along axis {} has no meaning: this cell has {dim} periodic \
+                     direction(s) and is not periodic along that one",
+                    cell.given_axis(axis)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn expand_impl(&self, cell: &Cell, fold: bool) -> Result<KPointSet> {
         self.validate()?;
         let dim = cell.dim();
-        let raw: Vec<([f64; 3], f64)> = match self {
+        if let KMesh::Explicit(list) = self {
+            return uniform_mesh(list)
+                .expect("validated above")
+                .expand_impl(cell, fold);
+        }
+        // The shift is refused here too: unlike a division it cannot be read as "once".
+        let fitting = match self {
+            KMesh::MonkhorstPack {
+                n,
+                shift,
+                gamma_centred,
+            } => KMesh::MonkhorstPack {
+                n: from_fn(|k| if k < dim { n[k] } else { 1 }),
+                shift: *shift,
+                gamma_centred: *gamma_centred,
+            },
+            other => other.clone(),
+        };
+        fitting.fits(cell)?;
+        let raw: Vec<([f64; 3], f64)> = match &fitting {
             KMesh::Gamma => vec![([0.0; 3], 1.0)],
             KMesh::MonkhorstPack {
                 n,
                 shift,
                 gamma_centred,
             } => {
-                let mut n = *n;
-                for (k, nk) in n.iter_mut().enumerate() {
-                    if k >= dim {
-                        *nk = 1;
-                    }
-                }
                 let total = (n[0] * n[1] * n[2]) as f64;
                 let mut out = Vec::with_capacity(n[0] * n[1] * n[2]);
                 for i in 0..n[0] {
@@ -198,18 +281,11 @@ impl KMesh {
                             let idx = [i, j, l];
                             let mut frac = [0.0f64; 3];
                             for (d, f) in frac.iter_mut().enumerate() {
-                                let nd = n[d] as f64;
-                                *f = if *gamma_centred {
-                                    idx[d] as f64 / nd
+                                *f = if d < dim {
+                                    mesh_point(idx[d], n[d], shift[d], *gamma_centred)
                                 } else {
-                                    // Original Monkhorst-Pack: (2r - n - 1) / 2n.
-                                    (2.0 * idx[d] as f64 - nd + 1.0) / (2.0 * nd)
+                                    0.0
                                 };
-                                if d < dim {
-                                    *f += shift[d] / nd;
-                                } else {
-                                    *f = 0.0;
-                                }
                             }
                             out.push((wrap_to_bz(frac), 1.0 / total));
                         }
@@ -217,27 +293,85 @@ impl KMesh {
                 }
                 out
             }
-            KMesh::Explicit(list) => {
-                let total: f64 = list.iter().map(|(_, w)| *w).sum();
-                list.iter()
-                    .map(|(k, w)| {
-                        let mut frac = *k;
-                        for (d, f) in frac.iter_mut().enumerate() {
-                            if d >= dim {
-                                *f = 0.0;
-                            }
-                        }
-                        (frac, w / total)
-                    })
-                    .collect()
-            }
+            KMesh::Explicit(_) => unreachable!("replaced by its mesh above"),
         };
-        Ok(KPointSet::from_raw(
-            raw,
-            cell,
-            fold && !matches!(self, KMesh::Explicit(_)),
-        ))
+        Ok(KPointSet::from_raw(raw, cell, fold))
     }
+}
+
+/// Fractional coordinate of point `i` of `n` along one direction of a Monkhorst–Pack mesh.
+fn mesh_point(i: usize, n: usize, shift: f64, gamma_centred: bool) -> f64 {
+    let (i, n) = (i as f64, n as f64);
+    let point = if gamma_centred {
+        i / n
+    } else {
+        // Original Monkhorst-Pack: (2r - n - 1) / 2n.
+        (2.0 * i - n + 1.0) / (2.0 * n)
+    };
+    point + shift / n
+}
+
+/// The Monkhorst–Pack mesh a list of weighted points writes out, if it is one.
+///
+/// `k` and `−k` carry the same information here, so a point counts half for each: a list folded by
+/// time reversal, with doubled weights, is the same mesh as the whole one.
+fn uniform_mesh(list: &[([f64; 3], f64)]) -> Option<KMesh> {
+    let mut points: Vec<([f64; 3], f64)> = Vec::with_capacity(2 * list.len());
+    for (k, w) in list {
+        if *w == 0.0 {
+            continue;
+        }
+        for k in [*k, [-k[0], -k[1], -k[2]]] {
+            let k = wrap_to_bz(k);
+            match points.iter_mut().find(|(other, _)| same_k(*other, k)) {
+                Some((_, weight)) => *weight += 0.5 * w,
+                None => points.push((k, 0.5 * w)),
+            }
+        }
+    }
+    let total: f64 = points.iter().map(|(_, w)| w).sum();
+    let share = total / points.len() as f64;
+    if points
+        .iter()
+        .any(|(_, w)| (w - share).abs() > 1.0e-6 * share)
+    {
+        return None;
+    }
+    let mut n = [1usize; 3];
+    let mut shift = [0.0; 3];
+    for axis in 0..3 {
+        let mut values: Vec<f64> = Vec::new();
+        for (k, _) in &points {
+            if !values.iter().any(|v| (v - k[axis]).abs() < 1.0e-9) {
+                values.push(k[axis]);
+            }
+        }
+        let count = values.len() as f64;
+        // Every value is `(i + s)/n` with one `s`, and closure under `k → −k` leaves it 0 or ½.
+        let s = (values[0] * count).rem_euclid(1.0);
+        let s = if s > 0.75 { s - 1.0 } else { s };
+        let snapped = if s.abs() < 1.0e-6 {
+            0.0
+        } else if (s - 0.5).abs() < 1.0e-6 {
+            0.5
+        } else {
+            return None;
+        };
+        if values.iter().any(|v| {
+            let i = v * count - snapped;
+            (i - i.round()).abs() > 1.0e-6
+        }) {
+            return None;
+        }
+        n[axis] = values.len();
+        shift[axis] = snapped;
+    }
+    // As many distinct points as the mesh has, all of them on it: the mesh, complete.
+    (points.len() == n[0] * n[1] * n[2]).then_some(KMesh::MonkhorstPack {
+        n,
+        shift,
+        gamma_centred: true,
+    })
 }
 
 /// An expanded, weighted set of k points.
@@ -246,6 +380,21 @@ pub struct KPointSet {
     pub points: Vec<KPoint>,
     /// Number of points before time-reversal folding — what the weights were normalized against.
     pub unfolded_count: usize,
+}
+
+/// Whether a mesh shifted by `s` of its spacing holds `−k` with every `k`; see [`KMesh::validate`].
+fn keeps_the_mesh_closed(s: f64) -> bool {
+    let doubled = 2.0 * s;
+    (doubled - doubled.round()).abs() <= 1.0e-12
+}
+
+fn unsupported_shift(s: f64, axis: usize) -> Pm7Error {
+    Pm7Error::InvalidInput(format!(
+        "k-point shift {s} along axis {axis} is not supported: only 0 and 0.5 (in units of the mesh \
+         spacing) give a set closed under k -> -k, which the real-part density assembly and the \
+         Born-von Karman exchange both require. An unsupported shift stalls the SCF rather than \
+         converging to a wrong answer."
+    ))
 }
 
 impl KPointSet {
@@ -438,12 +587,33 @@ mod tests {
     }
 
     #[test]
-    fn explicit_lists_renormalize_and_are_validated() {
-        let set = KMesh::Explicit(vec![([0.0, 0.0, 0.0], 2.0), ([0.25, 0.0, 0.0], 2.0)])
-            .expand(&cubic())
-            .unwrap();
-        assert_eq!(set.len(), 2, "an explicit list must not be folded");
-        assert!((set.weight_sum() - 1.0).abs() < 1e-15);
+    fn an_explicit_list_is_the_mesh_it_writes_out() {
+        let k = |x: f64, w: f64| ([x, 0.0, 0.0], w);
+        let whole = vec![k(0.5, 1.0), k(0.25, 1.0), k(0.0, 1.0), k(0.75, 1.0)];
+        let folded = vec![k(0.0, 2.0), k(0.25, 4.0), k(-0.5, 2.0)];
+        let shifted = vec![k(0.125, 1.0), k(0.375, 1.0)];
+        let reference = KMesh::grid(4, 1, 1).expand(&cubic()).unwrap();
+        for list in [whole, folded] {
+            let mesh = KMesh::Explicit(list);
+            assert_eq!(mesh.divisions(), [4, 1, 1]);
+            let set = mesh.expand(&cubic()).unwrap();
+            assert_eq!(set.len(), reference.len());
+            for (a, b) in set.points.iter().zip(&reference.points) {
+                assert!(same_k(a.frac, b.frac) && (a.weight - b.weight).abs() < 1e-15);
+            }
+        }
+        let set = KMesh::Explicit(shifted).expand_unfolded(&cubic()).unwrap();
+        assert_eq!(set.len(), 4);
+        assert!(set.points.iter().all(|p| (p.weight - 0.25).abs() < 1e-15));
+
+        // Not meshes: a gap in the row, unequal weights, a path.
+        for list in [
+            vec![k(0.0, 1.0), k(0.25, 1.0)],
+            vec![k(0.0, 1.0), k(0.5, 2.0)],
+            vec![k(0.0, 1.0), k(0.1, 1.0), k(0.2, 1.0)],
+        ] {
+            assert!(KMesh::Explicit(list).validate().is_err());
+        }
         assert!(KMesh::Explicit(vec![]).validate().is_err());
         assert!(KMesh::Explicit(vec![([0.0; 3], -1.0)]).validate().is_err());
         assert!(KMesh::MonkhorstPack {
@@ -453,5 +623,30 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+}
+
+/// Checked by `cargo kani`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// No division whatever overflows, and none gives a mesh above the bound.
+    #[kani::proof]
+    fn no_mesh_is_above_the_bound() {
+        let n: [usize; 3] = kani::any();
+        if let Some(total) = mesh_size(n) {
+            assert!(total <= MAX_POINTS);
+        }
+    }
+
+    /// Up to 256 divisions along every axis, which is where the bound lies for equal ones.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn a_mesh_has_the_product_of_its_divisions() {
+        let n: [u16; 3] = kani::any();
+        kani::assume(n.iter().all(|&k| k <= 256));
+        let n = n.map(usize::from);
+        assert!(mesh_size(n) == Some(n[0] * n[1] * n[2]));
     }
 }

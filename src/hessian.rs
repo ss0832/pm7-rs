@@ -18,6 +18,9 @@
 //! that is not a stationary point they carry real curvature, and water at its experimental geometry
 //! put three of them at 71, 121 and 181 cm⁻¹. They are removed by symmetry now, never by size.
 
+use crate::constants::{
+    AMU_TO_ELECTRON_MASS, EV_TO_HARTREE, MASS_WEIGHTED_AU_TO_EV_PER_ANGSTROM2_AMU,
+};
 use crate::data_tables::MASS;
 use crate::dual::Scalar;
 use crate::error::Result;
@@ -43,11 +46,8 @@ pub(crate) fn beta_of(elem: &crate::params::Pm7Element, orb: u8) -> f64 {
 }
 
 /// True when the molecule contains a d-bearing atom (uses the MNDO/d kernels).
-fn molecule_has_d(molecule: &Molecule, params: &Pm7Parameters) -> bool {
-    molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false))
+pub(crate) fn molecule_has_d(molecule: &Molecule, params: &Pm7Parameters) -> bool {
+    params.uses_d_kernel(molecule)
 }
 
 /// Second-order (Dual2) two-electron integrals + 9×9 overlap for an ordered pair
@@ -93,32 +93,23 @@ pub(crate) fn pair_dual2_at(
     // second derivative of the two-center integrals collapses there, so finite-difference the
     // f64 integrals for that rare pair (`dvec` itself is exact and kept as the seeded vars).
     let d = pb - pa;
-    if crate::rotfix::near_frame_singularity(d, has_any_d) {
-        let (te, s) = crate::rotfix::pair_dual2_fd(ea, eb, d, has_any_d);
+    if crate::rotfix::near_frame_singularity(ea, eb, d, has_any_d) {
+        let (te, s) = crate::rotfix::pair_dual2_fd(ea, eb, d);
         return Ok((te, s, dvec));
     }
     let te = crate::integrals::pair_two_electron_g::<Dual2>(ea, eb, dvec);
-    let mut s = [[Dual2::constant(0.0); 9]; 9];
-    if has_any_d {
-        s = crate::overlap_d::diat_overlap::<Dual2>(ea, eb, dvec);
-    } else {
-        let s4 = crate::overlap::diatom_overlap_dual2(ea, pa, eb, pb)?;
-        for i in 0..4 {
-            for j in 0..4 {
-                s[i][j] = s4[i][j];
-            }
-        }
-    }
+    let s = crate::overlap_d::pair_overlap::<Dual2>(ea, eb, dvec)?;
     Ok((te, s, dvec))
 }
 
 #[derive(Clone, Debug)]
 pub struct VibrationalModes {
-    /// Cartesian Hessian (eV/Bohr²), symmetric, size `3N × 3N`.
+    /// Cartesian Hessian (Hartree/Bohr²), symmetric, size `3N × 3N`.
     pub hessian: Matrix,
     /// Harmonic frequencies (cm⁻¹), ascending; negative = imaginary (saddle/unconverged).
     pub frequencies_cm: Vec<f64>,
-    /// Mass-weighted eigenvalues (eV/(Å²·amu)).
+    /// Eigenvalues `ω²` of the mass-weighted Hessian in atomic units, Hartree/(Bohr²·mₑ): the square
+    /// of the mode's energy `ħω` in Hartree.
     pub eigenvalues: Vec<f64>,
     /// Mass-weighted normal modes as the **columns** of a `3N × 3N` matrix, in the same ascending
     /// order as `frequencies_cm`. Eigenvectors of `H_ij / sqrt(m_i m_j)`, orthonormal.
@@ -142,7 +133,7 @@ pub struct VibrationalModes {
 pub struct RemovedSubspace {
     /// The generators, and the geometry they were derived from.
     pub subspace: crate::projection::RigidSubspace,
-    /// `<v|H_mw|v>` per generator, eV/(Å²·amu).
+    /// `<v|H_mw|v>` per generator, in the unit of [`VibrationalModes::eigenvalues`].
     ///
     /// Exactly zero for the translations at **any** geometry — translational invariance is
     /// unconditional, so this is the molecular acoustic sum rule and a non-zero value here is a
@@ -156,7 +147,7 @@ pub struct RemovedSubspace {
     pub zero_indices: Vec<usize>,
 }
 
-/// Cartesian Hessian (eV/Bohr²) by central differences of the analytic gradient.
+/// Cartesian Hessian (Hartree/Bohr²) by central differences of the analytic gradient.
 pub fn numerical_hessian(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -251,15 +242,57 @@ pub fn vibrational_analysis_projected(
     projection: Projection,
 ) -> Result<VibrationalModes> {
     // CPHF analytic Hessian (no SCF re-runs); UHF falls back to finite differences internally.
-    let hessian = analytic_hessian(molecule, params, options, step)?;
-    vibrational_modes_projected(molecule, hessian, projection)
+    let solved =
+        analytic_hessian_with(molecule, params, options, step, &HessianRequest::default())?;
+    warn_away_from_a_stationary_point(molecule, params, options, &solved.scf);
+    vibrational_modes_in_field(molecule, solved.hessian, projection, options.active_field())
+}
+
+/// The largest gradient component, in Hartree/Bohr, up to which harmonic frequencies are reported
+/// without a remark. An optimization stops at 3.7e-5.
+const STATIONARY_GRADIENT: f64 = 1.0e-3;
+
+/// Say that frequencies are asked for where the energy is not stationary. `PM7_QUIET` silences it.
+///
+/// Harmonic frequencies describe a stationary point, and MOPAC refuses to compute them elsewhere. A
+/// structure can be off its minimum without the caller knowing: `optimize` follows one SCF solution,
+/// and a new calculation at its final structure may find another.
+pub(crate) fn warn_away_from_a_stationary_point(
+    molecule: &Molecule,
+    params: &Pm7Parameters,
+    options: &Pm7Options,
+    scf: &crate::scf::Pm7Result,
+) {
+    if std::env::var_os("PM7_QUIET").is_some() {
+        return;
+    }
+    let mut here = options.clone();
+    here.initial_density = Some(scf.density.clone());
+    here.initial_spin_density = scf.spin_density.clone();
+    let Ok(out) = crate::gradient::closed_form_gradient(molecule, params, &here) else {
+        return;
+    };
+    let largest = out
+        .gradient
+        .iter()
+        .flat_map(|g| [g.x.abs(), g.y.abs(), g.z.abs()])
+        .fold(0.0, f64::max);
+    if largest > STATIONARY_GRADIENT {
+        eprintln!(
+            "pm7-rs: these frequencies are for a structure that is not a stationary point: its largest \
+             gradient component is {largest:.4} Hartree/Bohr. Optimize the structure first. If it comes \
+             from an optimization, a new SCF found another solution there than the optimization \
+             followed. Set PM7_QUIET to silence this."
+        );
+    }
 }
 
 /// Mass-weight, project out the rigid-body subspace, diagonalize, and convert an already-computed
 /// Cartesian Hessian.
 ///
 /// Split out from [`vibrational_analysis`] so [`crate::ir`] can reuse the modes of the Hessian it
-/// has already solved rather than solving a second one.
+/// has already solved rather than solving a second one. The Hessian is in Hartree/Bohr², as
+/// [`analytic_hessian`] returns it.
 ///
 /// Uses [`Projection::Rigid`], which is what a harmonic spectrum means; see
 /// [`vibrational_modes_projected`] for the other options and for why a molecule and a cell return
@@ -268,8 +301,10 @@ pub fn vibrational_modes_from(molecule: &Molecule, hessian: Matrix) -> Result<Vi
     vibrational_modes_projected(molecule, hessian, Projection::default())
 }
 
-/// `sqrt(lambda)` in cm⁻¹, negative for an imaginary mode. A sign test, which is exact.
-fn frequency_of(lambda: f64) -> f64 {
+/// The wavenumber in cm⁻¹ of an eigenvalue `ω²` in atomic units, negative for an imaginary mode. A
+/// sign test, which is exact.
+pub(crate) fn frequency_of(lambda: f64) -> f64 {
+    let lambda = lambda * MASS_WEIGHTED_AU_TO_EV_PER_ANGSTROM2_AMU;
     if lambda >= 0.0 {
         SQRT_EV_PER_ANG2_AMU_TO_CM * lambda.sqrt()
     } else {
@@ -298,21 +333,37 @@ pub fn vibrational_modes_projected(
     hessian: Matrix,
     projection: Projection,
 ) -> Result<VibrationalModes> {
+    vibrational_modes_in_field(molecule, hessian, projection, None)
+}
+
+/// [`vibrational_modes_projected`], for a Hessian that was computed in a uniform electric field.
+///
+/// The field has to be named here because it decides which rotations are still symmetries; see
+/// [`RigidSubspace::in_field`].
+pub fn vibrational_modes_in_field(
+    molecule: &Molecule,
+    hessian: Matrix,
+    projection: Projection,
+    field: Option<&crate::field::ExternalField>,
+) -> Result<VibrationalModes> {
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
 
-    // Mass-weight: H'_ij = H_ij / sqrt(m_i m_j), converting eV/Bohr² → eV/Å².
-    let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
+    // Mass-weight: H'_ij = H_ij / sqrt(m_i m_j), with the masses in electron masses.
     let mass_of = |dof: usize| MASS[molecule.atoms[dof / 3].z as usize];
     let mut mw = Matrix::zeros(ndof, ndof);
     for i in 0..ndof {
         for j in 0..ndof {
             let mij = (mass_of(i) * mass_of(j)).sqrt();
-            mw[(i, j)] = hessian[(i, j)] * a0_sq / mij; // eV/(Å²·amu)
+            mw[(i, j)] = hessian[(i, j)] / (mij * AMU_TO_ELECTRON_MASS);
         }
     }
 
-    let rigid = RigidSubspace::of(molecule, projection)?;
+    let field = field.filter(|f| !f.is_zero()).map(|f| {
+        let [x, y, z] = f.volts_per_angstrom;
+        crate::math::Vec3::new(x, y, z)
+    });
+    let rigid = RigidSubspace::in_field(molecule, projection, field)?;
     let removed_dim = rigid.dimension();
     // Diagonalize inside the complement. `Bᵀ (H B)` rather than `(Bᵀ H) B` so the larger product
     // runs first and the second is `M × 3N` against `3N × M`; `gemm` transposes through a view, so
@@ -475,7 +526,7 @@ impl HessianRequest {
 /// An analytic Hessian plus whatever [`HessianRequest`] asked to keep alongside it.
 #[derive(Clone, Debug)]
 pub struct HessianResult {
-    /// Cartesian Hessian in eV/Bohr² — exactly what [`analytic_hessian`] returns.
+    /// Cartesian Hessian in Hartree/Bohr² — exactly what [`analytic_hessian`] returns.
     pub hessian: Matrix,
     /// The converged SCF at this geometry, returned so the caller need not run it again.
     pub scf: crate::scf::Pm7Result,
@@ -484,7 +535,7 @@ pub struct HessianResult {
     pub response: Option<OrbitalResponse>,
 }
 
-/// **Analytic (CPHF) Cartesian Hessian** (eV/Bohr²).
+/// **Analytic (CPHF) Cartesian Hessian** (Hartree/Bohr²).
 ///
 /// A thin wrapper over [`analytic_hessian_with`] that keeps nothing but the Hessian.
 ///
@@ -533,33 +584,57 @@ fn zone_centre_from_response(
     )?;
     let n = result.force_constants.n;
     let mut hessian = Matrix::zeros(n, n);
-    let mut worst_imaginary = 0.0_f64;
-    let mut scale = 0.0_f64;
     for i in 0..n {
         for j in 0..n {
-            let (re, im) = result.force_constants.get(i, j);
-            hessian[(i, j)] = re;
-            worst_imaginary = worst_imaginary.max(im.abs());
-            scale = scale.max(re.abs());
+            // Real at `q = 0`: the solver has checked that and dropped the rounding.
+            hessian[(i, j)] = result.force_constants.get(i, j).0;
         }
-    }
-    // `Φ(q = 0) = Σ_T Φ(T)` is a sum of real blocks with unit phases, so it is real by
-    // construction. Measure that rather than dropping the imaginary part: a phase error would
-    // otherwise be silently discarded here, which is the one place it could hide.
-    let allowed = 1.0e-9 * scale.max(1.0);
-    if worst_imaginary > allowed {
-        return Err(crate::error::Pm7Error::ResponseFailed(format!(
-            "the zone-centre force constants came back with an imaginary part of \
-             {worst_imaginary:.3e} against a real scale of {scale:.3e}. At q = 0 every Bloch phase \
-             is 1 and Φ is a sum of real blocks, so this is a defect in the construction rather \
-             than rounding."
-        )));
     }
     Ok(HessianResult {
         hessian,
         scf: result.scf,
         response: None,
     })
+}
+
+/// How much two energies of one state may differ, in eV.
+const SAME_STATE_EV: f64 = 1.0e-6;
+
+/// The entropy term of a smearing, in eV, below which every orbital counts as full or empty.
+const WHOLE_OCCUPATIONS_EV: f64 = 1.0e-10;
+
+/// The options that solve a closed shell at Γ with whole orbitals, and its ground state as asked for, where the
+/// mesh is that one point and a smearing leaves every orbital full or empty.
+fn whole_occupations_at_gamma(
+    molecule: &Molecule,
+    params: &Pm7Parameters,
+    options: &Pm7Options,
+    pbc: &crate::pbc::PbcOptions,
+) -> Result<Option<(Pm7Options, crate::scf::Pm7Result)>> {
+    let one_point_at_gamma =
+        pbc.kmesh.divisions() == [1; 3] && (0..3).all(|axis| pbc.kmesh.point_along(axis, 0) == 0.0);
+    let open_shell =
+        options.multiplicity > 1 || options.reference == crate::scf::ScfReference::Unrestricted;
+    if !one_point_at_gamma || open_shell {
+        return Ok(None);
+    }
+    let scf = crate::scf::run_pm7(molecule, params, options)?;
+    if !scf.converged
+        || scf.unrestricted
+        || scf
+            .entropy_ev
+            .is_some_and(|e| e.abs() > WHOLE_OCCUPATIONS_EV)
+    {
+        return Ok(None);
+    }
+    let mut at_gamma = options.clone();
+    at_gamma.pbc = Some(crate::pbc::PbcOptions {
+        kmesh: crate::pbc::KMesh::Gamma,
+        smearing: crate::pbc::Smearing::None,
+        ..pbc.clone()
+    });
+    at_gamma.initial_density = Some(scf.density.clone());
+    Ok(Some((at_gamma, scf)))
 }
 
 /// [`analytic_hessian`], optionally keeping the CPHF orbital response.
@@ -592,8 +667,30 @@ pub fn analytic_hessian_with(
         // perturbation solver does; at `q = 0` its force constants **are** the k-point zone-centre
         // Hessian, so refusing here (as v0.2.1 did, pointing at `numerical_hessian`) was refusing
         // to make one call.
-        if pbc.kmesh.divisions() != [1, 1, 1] {
-            return zone_centre_from_response(molecule, params, options);
+        //
+        // The Γ arm is only for Γ itself. A one-point mesh can sit elsewhere (a shift, or an
+        // explicit point), and with smearing its occupations may not be whole; both are the solver's. Where
+        // they are whole, as in every insulator, the answer is that of the Γ arm, which takes a
+        // fraction of the time and the memory.
+        if !matches!(pbc.kmesh, crate::pbc::KMesh::Gamma) {
+            return match whole_occupations_at_gamma(molecule, params, options, &pbc)? {
+                Some((at_gamma, scf)) => {
+                    let ground = crate::scf::run_pm7(molecule, params, &at_gamma)?;
+                    if ground.unrestricted || (ground.total_ev - scf.total_ev).abs() > SAME_STATE_EV
+                    {
+                        return zone_centre_from_response(molecule, params, options);
+                    }
+                    let hessian = crate::hessian_pbc::analytic_hessian_periodic(
+                        molecule, params, &at_gamma, &ground,
+                    )?;
+                    Ok(HessianResult {
+                        hessian,
+                        scf,
+                        response: None,
+                    })
+                }
+                None => zone_centre_from_response(molecule, params, options),
+            };
         }
         // A Γ mesh has two arms, and which one applies is a question the SCF has already answered:
         // `analytic_hessian_periodic` has no unrestricted CPHF at all. Re-deriving "is this cell
@@ -609,7 +706,10 @@ pub fn analytic_hessian_with(
         // `KMesh::Gamma` does not build the translation-resolved Hamiltonian the response needs, so
         // the solver promotes the sampling to `grid(1, 1, 1)` and converges a different object.
         if scf.unrestricted {
-            return zone_centre_from_response(molecule, params, options);
+            let mut from_here = options.clone();
+            from_here.initial_density = Some(scf.density);
+            from_here.initial_spin_density = scf.spin_density;
+            return zone_centre_from_response(molecule, params, &from_here);
         }
         let _ = step;
         let hessian =
@@ -651,7 +751,7 @@ pub fn analytic_hessian_with(
     )?;
     let p = scf.density.clone();
     let c = scf.mo_coeff.clone();
-    let eps = scf.mo_energies.clone();
+    let eps = scf.mo_energies_ev();
     let n_occ = scf.n_occ;
 
     // 1) Skeleton (fixed-density) second derivative — fully analytic via second-order AD
@@ -835,7 +935,7 @@ pub fn analytic_hessian_with(
         }
     }
     Ok(HessianResult {
-        hessian: sym,
+        hessian: sym.scaled(EV_TO_HARTREE),
         scf,
         response: retained,
     })
@@ -1094,25 +1194,37 @@ pub(crate) fn cphf_ov_with_kernel(
     kernel: &dyn Fn(&Matrix) -> Result<Matrix>,
     max_iterations: usize,
 ) -> Result<Matrix> {
+    let response = |u: &Matrix| -> Result<Matrix> {
+        let rho = {
+            let _t = crate::profile::stage("cphf: response density (AO)");
+            ao_response_density(u, cv, co)
+        };
+        let g = {
+            let _t = crate::profile::stage("cphf: response Fock");
+            kernel(&rho)?
+        };
+        let _t = crate::profile::stage("cphf: project to ov");
+        Ok(project_ov(&g, cv, co))
+    };
     let context = CphfContext {
         g_ov,
         denom,
-        cv,
-        co,
-        kernel,
+        response: &response,
         max_iterations: cphf_budget(max_iterations)?,
     };
     context.solve()
 }
 
 /// Everything one CPHF solve needs, so the conjugate-gradient and fixed-point solvers can share it.
+///
+/// An unrestricted response is the same system with the α and β rotations one after the other in one
+/// matrix of a single row: every operation here but `response` is an elementwise one or an inner product.
 struct CphfContext<'a> {
     g_ov: &'a Matrix,
     /// `ε_i − ε_a`, so it is **negative** for every occupied–virtual pair.
     denom: &'a Matrix,
-    cv: &'a Matrix,
-    co: &'a Matrix,
-    kernel: &'a dyn Fn(&Matrix) -> Result<Matrix>,
+    /// `[G(ΔP(U))]_ov`.
+    response: &'a dyn Fn(&Matrix) -> Result<Matrix>,
     /// Operator applications this solve may spend, shared by both solvers below —
     /// [`crate::scf::Pm7Options::cphf_max_iterations`].
     max_iterations: usize,
@@ -1135,9 +1247,6 @@ const CPHF_TOLERANCE: f64 = 1.0e-9;
 /// came back looking like every other Hessian. Frequencies built on it are wrong by an amount
 /// nobody could see.
 ///
-/// A free function rather than a method because the restricted and unrestricted solvers do not
-/// share a loop, and having refused through two different messages is how the unrestricted one kept
-/// the old behaviour three releases longer than the restricted one.
 fn refuse_unconverged(residual: f64, iterations: usize) -> crate::error::Pm7Error {
     crate::error::Pm7Error::ResponseFailed(format!(
         "the CPHF did not converge after {iterations} operator applications: residual \
@@ -1148,7 +1257,7 @@ fn refuse_unconverged(residual: f64, iterations: usize) -> crate::error::Pm7Erro
           on `Pm7Options`. It costs iterations and moves nothing else, since the tolerance is \
           unchanged. Expect to need a lot more rather than a little, and expect the residual to \
           wander on the way — measured on cubic SrTiO3 (a 0.28 eV PM7 gap), `phonons --supercell \
-          2 2 2` gives 6e-9 at the default 100, 9e-7 at 200, 1e-7 at 400 and 2e-9 at 800, and \
+          2 2 2` gives 6e-9 at 100, 9e-7 at 200, 1e-7 at the default 400 and 2e-9 at 800, and \
           converges at 1600. Tightening `scf_tolerance` also helps, by improving the conditioning. \
           For a periodic cell `dfpt` is a different solver on the same response and is often much \
           cheaper: it converges that SrTiO3 zone centre to 8e-11 in fourteen iterations."
@@ -1195,18 +1304,7 @@ impl CphfContext<'_> {
 
     /// The orbital Hessian `A U = (ε_a − ε_i) U + [G(ΔP(U))]_ov`.
     fn apply(&self, u: &Matrix) -> Result<Matrix> {
-        let rho = {
-            let _t = crate::profile::stage("cphf: response density (AO)");
-            ao_response_density(u, self.cv, self.co)
-        };
-        let g = {
-            let _t = crate::profile::stage("cphf: response Fock");
-            (self.kernel)(&rho)?
-        };
-        let mut out = {
-            let _t = crate::profile::stage("cphf: project to ov");
-            project_ov(&g, self.cv, self.co)
-        };
+        let mut out = (self.response)(u)?;
         for ((v, uu), d) in out
             .as_mut_slice()
             .iter_mut()
@@ -1326,18 +1424,7 @@ impl CphfContext<'_> {
             u
         };
         let step = |u: &Matrix| -> Result<Matrix> {
-            let rho = {
-                let _t = crate::profile::stage("cphf: response density (AO)");
-                ao_response_density(u, self.cv, self.co)
-            };
-            let kr = {
-                let _t = crate::profile::stage("cphf: response Fock");
-                (self.kernel)(&rho)?
-            };
-            let g_resp = {
-                let _t = crate::profile::stage("cphf: project to ov");
-                project_ov(&kr, self.cv, self.co)
-            };
+            let g_resp = (self.response)(u)?;
             let mut rhs = self.g_ov.clone();
             for (rv, gv) in rhs.as_mut_slice().iter_mut().zip(g_resp.as_slice()) {
                 *rv += *gv;
@@ -1638,7 +1725,7 @@ fn analytic_hessian_uhf(
         }
     }
     Ok(HessianResult {
-        hessian: sym,
+        hessian: sym.scaled(EV_TO_HARTREE),
         scf: scf.clone(),
         response: retained,
     })
@@ -1811,16 +1898,10 @@ fn skeleton_fock_ov_spin(
     Ok((gova, govb))
 }
 
-/// Coupled α/β CPHF solve for one perturbation (MO occ–virt blocks). Iterate
-/// `Uσ = (Gσ_skel + [J(ΔP_tot) − Kσ(ΔPσ)]_ov) / (εσ_i − εσ_a)` to self-consistency; the α and β
-/// channels couple through the total response density `ΔP_tot = ΔPα + ΔPβ` in the Coulomb term.
-///
-/// **This solver used to return its last iterate as `Ok` when it ran out of budget**, which is the
-/// defect `CphfContext::refuse_unconverged` was written to fix on the restricted path and which
-/// survived here because the two solvers do not share a loop. A Hessian assembled from an
-/// unconverged `U` is not approximately right — the relaxation term is linear in the error — and
-/// it comes back looking like every other Hessian. It refuses now, through the same message, and
-/// the budget it refuses at is the caller's.
+/// Coupled α/β CPHF solve for one perturbation (MO occ–virt blocks):
+/// `Uσ = (Gσ_skel + [J(ΔP_tot) − Kσ(ΔPσ)]_ov) / (εσ_i − εσ_a)`; the α and β channels couple through the
+/// total response density `ΔP_tot = ΔPα + ΔPβ` in the Coulomb term. Solved by [`CphfContext`], which
+/// refuses a response that did not converge within the budget of the caller.
 #[allow(clippy::too_many_arguments)]
 fn ucphf_ov(
     ga: &Matrix,
@@ -1838,152 +1919,54 @@ fn ucphf_ov(
     exchange_cutoff: Option<(f64, f64)>,
     max_iterations: usize,
 ) -> Result<(Matrix, Matrix)> {
-    let max_iterations = cphf_budget(max_iterations)?;
-    let div = |num: &Matrix, denom: &Matrix| -> Matrix {
-        let mut u = num.clone();
-        for (uv, dv) in u.as_mut_slice().iter_mut().zip(denom.as_slice()) {
-            *uv = if dv.abs() < 1.0e-10 { 0.0 } else { *uv / *dv };
-        }
-        u
+    let joined = |a: &Matrix, b: &Matrix| -> Matrix {
+        let mut both = Matrix::zeros(1, a.as_slice().len() + b.as_slice().len());
+        let (first, second) = both.as_mut_slice().split_at_mut(a.as_slice().len());
+        first.copy_from_slice(a.as_slice());
+        second.copy_from_slice(b.as_slice());
+        both
     };
-    // Coupled α/β fixed-point step f(Uα,Uβ) = (div(Gα + Gα_resp), div(Gβ + Gβ_resp)).
-    let step = |ua: &Matrix, ub: &Matrix| -> Result<(Matrix, Matrix)> {
-        let dpa = ao_response_density_w(ua, cva, coa, 1.0);
-        let dpb = ao_response_density_w(ub, cvb, cob, 1.0);
+    let split = |both: &Matrix| -> (Matrix, Matrix) {
+        let mut a = Matrix::zeros(ga.rows, ga.cols);
+        let mut b = Matrix::zeros(gb.rows, gb.cols);
+        let (first, second) = both.as_slice().split_at(a.as_slice().len());
+        a.as_mut_slice().copy_from_slice(first);
+        b.as_mut_slice().copy_from_slice(second);
+        (a, b)
+    };
+    let response = |both: &Matrix| -> Result<Matrix> {
+        let (ua, ub) = split(both);
+        let dpa = ao_response_density_w(&ua, cva, coa, 1.0);
+        let dpb = ao_response_density_w(&ub, cvb, cob, 1.0);
         let mut dpt = dpa.clone();
         for (t, x) in dpt.as_mut_slice().iter_mut().zip(dpb.as_slice()) {
             *t += *x;
         }
-        // Response two-electron Focks Gσ(ΔP) = build_fock_spin(ΔP_tot, ΔPσ) − H_core.
-        let mut fa_r = crate::fock::build_fock_spin_x(
-            molecule,
-            basis,
-            params,
-            core,
-            &dpt,
-            &dpa,
-            exchange_cutoff,
-        )?;
-        let mut fb_r = crate::fock::build_fock_spin_x(
-            molecule,
-            basis,
-            params,
-            core,
-            &dpt,
-            &dpb,
-            exchange_cutoff,
-        )?;
-        for (xv, hv) in fa_r.as_mut_slice().iter_mut().zip(core.h_core.as_slice()) {
-            *xv -= *hv;
-        }
-        for (xv, hv) in fb_r.as_mut_slice().iter_mut().zip(core.h_core.as_slice()) {
-            *xv -= *hv;
-        }
-        let ga_resp = project_ov(&fa_r, cva, coa);
-        let gb_resp = project_ov(&fb_r, cvb, cob);
-        let mut rhs_a = ga.clone();
-        for (rv, gv) in rhs_a.as_mut_slice().iter_mut().zip(ga_resp.as_slice()) {
-            *rv += *gv;
-        }
-        let mut rhs_b = gb.clone();
-        for (rv, gv) in rhs_b.as_mut_slice().iter_mut().zip(gb_resp.as_slice()) {
-            *rv += *gv;
-        }
-        Ok((div(&rhs_a, denom_a), div(&rhs_b, denom_b)))
+        // Gσ(ΔP) = build_fock_spin(ΔP_tot, ΔPσ) − H_core.
+        let of_spin = |dp: &Matrix, cv: &Matrix, co: &Matrix| -> Result<Matrix> {
+            let mut f = crate::fock::build_fock_spin_x(
+                molecule,
+                basis,
+                params,
+                core,
+                &dpt,
+                dp,
+                exchange_cutoff,
+            )?;
+            for (xv, hv) in f.as_mut_slice().iter_mut().zip(core.h_core.as_slice()) {
+                *xv -= *hv;
+            }
+            Ok(project_ov(&f, cv, co))
+        };
+        Ok(joined(&of_spin(&dpa, cva, coa)?, &of_spin(&dpb, cvb, cob)?))
     };
-    // Pulay-DIIS on the combined (α,β) error (see [`cphf_diis`]); same solution, fewer iterations.
-    let max_diis = 8;
-    let mut ua = div(ga, denom_a);
-    let mut ub = div(gb, denom_b);
-    let mut ima: Vec<Matrix> = Vec::new();
-    let mut imb: Vec<Matrix> = Vec::new();
-    let mut erra: Vec<Matrix> = Vec::new();
-    let mut errb: Vec<Matrix> = Vec::new();
-    let mut last_error = f64::INFINITY;
-    for _ in 0..max_iterations {
-        let (fa, fb) = step(&ua, &ub)?;
-        let mut ea = fa.clone();
-        for (ev, uv) in ea.as_mut_slice().iter_mut().zip(ua.as_slice()) {
-            *ev -= *uv;
-        }
-        let mut eb = fb.clone();
-        for (ev, uv) in eb.as_mut_slice().iter_mut().zip(ub.as_slice()) {
-            *ev -= *uv;
-        }
-        // The two channels' errors as one vector, which is also what `cphf_diis2` minimizes — the
-        // same measure the restricted solver applies to its single channel.
-        let diff = (ea.as_slice().iter().map(|x| x * x).sum::<f64>()
-            + eb.as_slice().iter().map(|x| x * x).sum::<f64>())
-        .sqrt();
-        if diff < CPHF_TOLERANCE {
-            return Ok((fa, fb));
-        }
-        last_error = diff;
-        ima.push(fa);
-        imb.push(fb);
-        erra.push(ea);
-        errb.push(eb);
-        if ima.len() > max_diis {
-            ima.remove(0);
-            imb.remove(0);
-            erra.remove(0);
-            errb.remove(0);
-        }
-        match cphf_diis2(&ima, &imb, &erra, &errb) {
-            Some((na, nb)) => {
-                ua = na;
-                ub = nb;
-            }
-            None => {
-                ua = ima.last().unwrap().clone();
-                ub = imb.last().unwrap().clone();
-            }
-        }
-    }
-    Err(refuse_unconverged(last_error, max_iterations))
-}
-
-/// Combined-spin Pulay-DIIS for the coupled α/β CPHF: the error metric sums both channels
-/// `B_ij = ⟨eα_i|eα_j⟩ + ⟨eβ_i|eβ_j⟩`, and both `Σ c_i fα_i`, `Σ c_i fβ_i` are returned.
-#[allow(clippy::type_complexity)]
-fn cphf_diis2(
-    ima: &[Matrix],
-    imb: &[Matrix],
-    erra: &[Matrix],
-    errb: &[Matrix],
-) -> Option<(Matrix, Matrix)> {
-    let n = erra.len();
-    if n < 2 {
-        return None;
-    }
-    let dim = n + 1;
-    let mut bmat = Matrix::zeros(dim, dim);
-    for i in 0..n {
-        for j in i..n {
-            let v = erra[i].frobenius_dot(&erra[j]) + errb[i].frobenius_dot(&errb[j]);
-            bmat[(i, j)] = v;
-            bmat[(j, i)] = v;
-        }
-        bmat[(i, n)] = -1.0;
-        bmat[(n, i)] = -1.0;
-    }
-    let mut rhs = vec![0.0; dim];
-    rhs[n] = -1.0;
-    let c = crate::linalg::solve_linear(&bmat, &rhs).ok()?;
-    if c.iter().take(n).any(|v| !v.is_finite() || v.abs() > 1.0e6) {
-        return None;
-    }
-    let mut ua = Matrix::zeros(ima[0].rows, ima[0].cols);
-    let mut ub = Matrix::zeros(imb[0].rows, imb[0].cols);
-    for i in 0..n {
-        for (uv, iv) in ua.as_mut_slice().iter_mut().zip(ima[i].as_slice()) {
-            *uv += c[i] * iv;
-        }
-        for (uv, iv) in ub.as_mut_slice().iter_mut().zip(imb[i].as_slice()) {
-            *uv += c[i] * iv;
-        }
-    }
-    Some((ua, ub))
+    let context = CphfContext {
+        g_ov: &joined(ga, gb),
+        denom: &joined(denom_a, denom_b),
+        response: &response,
+        max_iterations: cphf_budget(max_iterations)?,
+    };
+    Ok(split(&context.solve()?))
 }
 
 #[inline]
@@ -2006,6 +1989,7 @@ fn component(v: &Vec3, k: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::HARTREE_TO_EV;
     use crate::optimizer::{optimize, OptOptions};
 
     /// Conjugate gradient and the fixed point solve the **same** linear system, so they must land
@@ -2038,7 +2022,7 @@ mod tests {
         let nvir = basis.nao - n_occ;
         let cv = submatrix_cols(&scf.mo_coeff, n_occ, nvir);
         let co = submatrix_cols(&scf.mo_coeff, 0, n_occ);
-        let denom = ov_denominators(&scf.mo_energies, n_occ, nvir);
+        let denom = ov_denominators(&scf.mo_energies_ev(), n_occ, nvir);
 
         // Any right-hand side in the ov block will do; the claim is about the solver, not about
         // which perturbation produced it. A deterministic pattern keeps the test reproducible.
@@ -2055,12 +2039,17 @@ mod tests {
             }
             Ok(g)
         };
+        let response = |u: &Matrix| -> Result<Matrix> {
+            Ok(project_ov(
+                &kernel(&ao_response_density(u, &cv, &co))?,
+                &cv,
+                &co,
+            ))
+        };
         let context = CphfContext {
             g_ov: &g_ov,
             denom: &denom,
-            cv: &cv,
-            co: &co,
-            kernel: &kernel,
+            response: &response,
             max_iterations: options.cphf_max_iterations,
         };
         let cg = context.solve().unwrap();
@@ -2100,7 +2089,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for i in 0..ndof {
             for j in 0..ndof {
-                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs());
+                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("analytic-vs-numerical Hessian max delta = {max_delta:.2e} eV/Bohr^2");
@@ -2123,7 +2112,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for i in 0..a.rows {
             for j in 0..a.cols {
-                max_delta = max_delta.max((a[(i, j)] - n[(i, j)]).abs());
+                max_delta = max_delta.max((a[(i, j)] - n[(i, j)]).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("d-shell analytic-vs-numerical Hessian max delta = {max_delta:.3e} eV/Bohr^2");
@@ -2153,7 +2142,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for i in 0..ndof {
             for j in 0..ndof {
-                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs());
+                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("UHF analytic-vs-numerical Hessian max delta = {max_delta:.2e}");
@@ -2175,7 +2164,7 @@ mod tests {
         let mut max_delta = 0.0_f64;
         for i in 0..ha.rows {
             for j in 0..ha.cols {
-                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs());
+                max_delta = max_delta.max((ha[(i, j)] - hn[(i, j)]).abs() * HARTREE_TO_EV);
             }
         }
         eprintln!("SH UHF d-shell analytic-vs-numerical Hessian max delta = {max_delta:.2e}");

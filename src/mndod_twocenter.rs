@@ -49,11 +49,12 @@ fn indexd(i: usize, j: usize) -> usize {
     (i + 9 * (j - 1)) - (j * (j - 1)) / 2
 }
 
-/// MOPAC `indx(i,j)` lower-triangle pair index (1-based).
+/// MOPAC `indx(i,j)` lower-triangle pair index (1-based). Zero for `(0, 0)`: the last orbital of an
+/// atom without any, which is what a lanthanide core of Sparkle/PM7 is.
 #[inline]
 fn indx(i: usize, j: usize) -> usize {
     let (i, j) = if i >= j { (i, j) } else { (j, i) };
-    (i * (i - 1)) / 2 + j
+    (i * i - i) / 2 + j
 }
 
 #[inline]
@@ -73,7 +74,9 @@ struct Rot<S: Scalar> {
 /// MOPAC `rotmat`: build the p/d rotation tensors from the i→j displacement
 /// `v = R_j − R_i` (Bohr). Returns the distance and the tensors.
 fn rotmat<S: Scalar>(v: [S; 3], has_d: bool) -> (S, Rot<S>) {
-    const SMALL: f64 = 1.0e-7;
+    // MOPAC leaves the turn out below 1e-7. The energy there is that of the bond on the axis, which its
+    // derivatives are not.
+    const SMALL: f64 = 1.0e-100;
     const PT5SQ3: f64 = 0.866_025_403_784_1;
     let (x11, x22, x33) = (v[0], v[1], v[2]);
     let b = x11 * x11 + x22 * x22;
@@ -252,10 +255,14 @@ fn reppd<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [S; 23] {
     let sj = ej.n_orb >= 4;
     let sq = |x: S, off: f64| (x * x + off).sqrt().recip();
 
-    // aee for the two-electron term uses po(1); the core-core gab (po(9)) is
-    // handled separately in repulsion.rs and not needed here.
+    // The additive terms here are `calpar`'s `0.5/am`, `0.5/ad`, `0.5/aq` (`rho0..rho2`), for
+    // every element. `po(2)`/`po(3)` are a different solution of the same equations, found by a
+    // search bounded at 5 Bohr; they belong to `spcore` and the d integrals only. The two agree
+    // for most elements and part where `hsp` is small (Ti, Cu, Tc, Ag, Lu, Re, Ir), which is
+    // where using `po` here cost up to 9 kcal/mol. The core-core gab (po(9)) is handled in
+    // repulsion.rs.
     let aee = {
-        let t = po(ei, 1) + po(ej, 1);
+        let t = ei.rho0 + ej.rho0;
         t * t
     };
     if !si && !sj {
@@ -264,11 +271,11 @@ fn reppd<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [S; 23] {
         let da = ei.dd;
         let qa = ei.qq * 2.0;
         let ade = {
-            let t = po(ei, 2) + po(ej, 1);
+            let t = ei.rho1 + ej.rho0;
             t * t
         };
         let aqe = {
-            let t = po(ei, 3) + po(ej, 1);
+            let t = ei.rho2 + ej.rho0;
             t * t
         };
         let ee = sq(r, aee) * ev;
@@ -280,11 +287,11 @@ fn reppd<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [S; 23] {
         let db = ej.dd;
         let qb = ej.qq * 2.0;
         let aed = {
-            let t = po(ei, 1) + po(ej, 2);
+            let t = ei.rho0 + ej.rho1;
             t * t
         };
         let aeq = {
-            let t = po(ei, 1) + po(ej, 3);
+            let t = ei.rho0 + ej.rho2;
             t * t
         };
         let ee = sq(r, aee) * ev;
@@ -302,14 +309,14 @@ fn reppd<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [S; 23] {
             let t = a + b;
             t * t
         };
-        let ade = sqp(po(ei, 2), po(ej, 1));
-        let aqe = sqp(po(ei, 3), po(ej, 1));
-        let aed = sqp(po(ei, 1), po(ej, 2));
-        let aeq = sqp(po(ei, 1), po(ej, 3));
-        let axx = sqp(po(ei, 2), po(ej, 2));
-        let adq = sqp(po(ei, 2), po(ej, 3));
-        let aqd = sqp(po(ei, 3), po(ej, 2));
-        let aqq = sqp(po(ei, 3), po(ej, 3));
+        let ade = sqp(ei.rho1, ej.rho0);
+        let aqe = sqp(ei.rho2, ej.rho0);
+        let aed = sqp(ei.rho0, ej.rho1);
+        let aeq = sqp(ei.rho0, ej.rho2);
+        let axx = sqp(ei.rho1, ej.rho1);
+        let adq = sqp(ei.rho1, ej.rho2);
+        let aqd = sqp(ei.rho2, ej.rho1);
+        let aqq = sqp(ei.rho2, ej.rho2);
         // inv(shift, off) = 1/sqrt((r+shift)^2 + off) with shift/off constants.
         let g = |x: S, off: f64| (x * x + off).sqrt().recip();
         let ee = g(r, aee) * ev;
@@ -506,8 +513,11 @@ fn spcore<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [[S; 3]; 11] {
     };
     core[1][1] = -((r2 + ssj).sqrt().recip()) * (ei_tore(ej) * ev);
     core[1][2] = -((r2 + ssi).sqrt().recip()) * (ei_tore(ei) * ev);
-    if ei.n_orb >= 4 || ej.n_orb >= 4 {
-        if ei.n_orb >= 4 {
+    // MOPAC tests the atomic number (`ni >= 3`), so helium's p shell gets no attraction to the
+    // other core.
+    let heavy = |e: &Pm7Element| e.n_orb >= 4 && e.z >= 3;
+    if heavy(ei) || heavy(ej) {
+        if heavy(ei) {
             let ppj = {
                 let t = acj + po(ei, 7);
                 t * t
@@ -537,7 +547,7 @@ fn spcore<S: Scalar>(ei: &Pm7Element, ej: &Pm7Element, r: S) -> [[S; 3]; 11] {
             core[3][1] = -(aj3) * ei_tore(ej);
             core[4][1] = -(aj4) * ei_tore(ej);
         }
-        if ej.n_orb >= 4 {
+        if heavy(ej) {
             let ppi = {
                 let t = aci + po(ej, 7);
                 t * t
@@ -675,16 +685,17 @@ fn reppd2<S: Scalar>(
         // a charge–charge (`coulomb`) distribution decays to the point charge, all others to 0.
         let (cfrac, point) = crate::integrals::feather_to_point(r);
         let point_add = point * (S::cst(1.0) - cfrac);
+        // MOPAC goes by the atomic number: helium carries a p shell and gets the s one only.
         let lasti = if dorbs_i {
             9
-        } else if ei.n_orb == 1 {
+        } else if ei.z < 3 {
             1
         } else {
             4
         };
         let lastk = if dorbs_j {
             9
-        } else if ej.n_orb == 1 {
+        } else if ej.z < 3 {
             1
         } else {
             4
@@ -915,7 +926,8 @@ fn rotate_left<S: Scalar>(
 }
 
 /// PM7 d-imbalance correction (MOPAC `rotatd` `method_PM7` block): set the mean
-/// of the two-center d Coulomb integrals equal to `<ss|ss>` (= ww[1]).
+/// of the two-center d Coulomb integrals equal to `<ss|ss>` (= ww[1]). A Sparkle partner has no
+/// orbitals and so no such integrals; only the attraction of its core is balanced.
 fn pm7_balance<S: Scalar>(ww: &mut [S], core: &mut [[S; 3]; 11], ei: &Pm7Element, ej: &Pm7Element) {
     let natorb_i = ei.n_orb;
     let natorb_j = ej.n_orb;
@@ -943,14 +955,16 @@ fn pm7_balance<S: Scalar>(ww: &mut [S], core: &mut [[S; 3]; 11], ei: &Pm7Element
             core[3][1] = core[3][1] + s;
             core[4][1] = core[4][1] + s;
         }
-        let mut sum = S::cst(0.0);
-        for i in 5..=9 {
-            sum = sum + ww[k * ((i * (i + 1)) / 2 - 1) + 1];
-        }
-        sum = ww[1] - sum * (1.0 / 5.0);
-        for i in 5..=9 {
-            let idx = k * ((i * (i + 1)) / 2 - 1) + 1;
-            ww[idx] = ww[idx] + sum;
+        if natorb_j > 0 {
+            let mut sum = S::cst(0.0);
+            for i in 5..=9 {
+                sum = sum + ww[k * ((i * (i + 1)) / 2 - 1) + 1];
+            }
+            sum = ww[1] - sum * (1.0 / 5.0);
+            for i in 5..=9 {
+                let idx = k * ((i * (i + 1)) / 2 - 1) + 1;
+                ww[idx] = ww[idx] + sum;
+            }
         }
         let s = core[1][1] - (core[7][1] + core[9][1] * 2.0 + core[10][1] * 2.0) * (1.0 / 5.0);
         core[7][1] = core[7][1] + s;
@@ -991,10 +1005,12 @@ fn pm7_balance<S: Scalar>(ww: &mut [S], core: &mut [[S; 3]; 11], ei: &Pm7Element
             core[3][2] = core[3][2] + s;
             core[4][2] = core[4][2] + s;
         }
-        let sum = ww[1] - (ww[15] + ww[21] + ww[28] + ww[36] + ww[45]) * (1.0 / 5.0);
-        for kk in 5..=9 {
-            let idx = (kk * (kk + 1)) / 2;
-            ww[idx] = ww[idx] + sum;
+        if natorb_i > 0 {
+            let sum = ww[1] - (ww[15] + ww[21] + ww[28] + ww[36] + ww[45]) * (1.0 / 5.0);
+            for kk in 5..=9 {
+                let idx = (kk * (kk + 1)) / 2;
+                ww[idx] = ww[idx] + sum;
+            }
         }
         let s = core[1][2] - (core[7][2] + core[9][2] * 2.0 + core[10][2] * 2.0) * (1.0 / 5.0);
         core[7][2] = core[7][2] + s;
@@ -1242,5 +1258,28 @@ mod tests {
             maxerr < 1.0e-6,
             "d-path dual gradient mismatch {maxerr:.2e}"
         );
+    }
+}
+
+/// Checked by `cargo kani`, for the nine orbitals of an atom.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn orbital() -> usize {
+        let i = kani::any();
+        kani::assume(1 <= i && i <= 9);
+        i
+    }
+
+    #[kani::proof]
+    fn a_pair_of_orbitals_has_a_number_of_its_own() {
+        let (i, j, k, l) = (orbital(), orbital(), orbital(), orbital());
+        let same = (i == k && j == l) || (i == l && j == k);
+        for index in [indexd, indx] {
+            assert!(1 <= index(i, j) && index(i, j) <= 45);
+            assert!((index(i, j) == index(k, l)) == same);
+        }
+        assert!(indx(0, 0) == 0);
     }
 }

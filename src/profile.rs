@@ -76,7 +76,7 @@ pub fn report() -> Option<String> {
     }
     let total: u128 = map.values().map(|(n, _)| *n).sum();
     let mut rows: Vec<(&str, u128, u64)> = map.iter().map(|(k, (n, c))| (*k, *n, *c)).collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1));
     let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(5).max(5);
     let mut out = String::from(
         "\nPM7 stage profile (thread-seconds: a stage on 16 cores reports about 16x its\n\

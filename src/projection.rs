@@ -49,17 +49,17 @@
 //!
 //! `I_1 = sum_A m_A |e_1 x d_A|^2` is zero **iff** every atom lies on the line through the centre of
 //! mass along `e_1` -- at which point `r_1` is the zero vector and there is nothing to normalize or
-//! project. So the test is [`LINEARITY_TOLERANCE`] on `I_1 / sum_A m_A |d_A|^2`, and its legitimacy
-//! under "no magnitude rules" is not a technicality:
+//! project. So the test is how far the atoms lie from that line, against [`LINEARITY_TOLERANCE`]:
 //!
 //! * It reads **only masses and coordinates**. The Hessian, the SCF and the frequencies are never
 //!   consulted, so it cannot mistake a soft vibration for a rotation -- it never sees a vibration.
-//! * The ratio is dimensionless and invariant under uniform scaling, rigid motion and a global mass
-//!   rescaling. It is the squared sine of the collinearity defect: a molecule bent by `d` gives
-//!   `O(d^2)`, so `1e-10` fires only below about `1e-5` rad. Geometries are collinear by
-//!   construction or visibly bent; nothing lands in between by accident.
-//! * The number the decision was made on is **reported** -- [`RigidSubspace::principal_moments`] and
-//!   [`RigidSubspace::inertia_scale`] are on the returned value.
+//! * The tolerance is the accuracy of a real geometry, not of the arithmetic. Four decimals in a
+//!   file, or an optimization converged to the default gradient, leave a linear molecule up to a
+//!   few 1e-3 Å off its line. Its "rotation about the axis" is then a normalizable vector, and that
+//!   vector *is* one of the two bends: projecting it deletes a real vibration. Through 0.2.4 the
+//!   test fired only below about 1e-5 rad, and an optimized CO2 lost a bend that way.
+//! * The numbers the decision was made on are **reported** -- [`RigidSubspace::principal_moments`]
+//!   and [`RigidSubspace::inertia_scale`] are on the returned value.
 //!
 //! There is no threshold-free option here. Always removing six would delete a real vibration from
 //! CO2. The choice is only ever *what* the threshold measures, and geometry is the honest answer.
@@ -91,6 +91,13 @@
 //! `freqcy.F90:154` calls it before every diagonalization, so MOPAC's *printed* frequencies have
 //! always been Eckart-treated and this crate's were not.
 //!
+//! # In an electric field
+//!
+//! A uniform field picks out a direction, and only a rotation about it leaves the energy alone. The
+//! other two turn the dipole in the field: a hydrogen fluoride molecule in 0.5 V/Å librates at
+//! 241 cm^-1. So `w` has to be parallel to the field as well, and a molecule keeps one rotation, a chain
+//! only one along a field that runs with it. See [`RigidSubspace::in_field`].
+//!
 //! # What a molecule in a box does not get
 //!
 //! A molecule in a large 3-D cell has librations that go to zero as the box grows, and **no
@@ -110,7 +117,8 @@ use crate::system::Molecule;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Projection {
     /// Every exact rigid-body symmetry the system actually has: three translations always, plus the
-    /// rotations whose generator is cell-periodic (`w x T = 0`) and non-degenerate (`I_w > 0`).
+    /// rotations whose generator is cell-periodic (`w x T = 0`), along the electric field if there is
+    /// one, and non-degenerate (`I_w > 0`).
     #[default]
     Rigid,
     /// Translations only -- the acoustic sum rule and nothing else.
@@ -143,11 +151,12 @@ impl Projection {
     }
 }
 
-/// The dimensionless collinearity test, on `I_1 / sum_A m_A |R_A - R_com|^2`.
+/// How far from a common line, in Bohr, atoms may lie and still count as collinear: 0.005 Å.
 ///
 /// Reads masses and coordinates only -- see the module docs for why that is what makes it a
-/// legitimate criterion rather than the magnitude rule this module exists to remove.
-pub const LINEARITY_TOLERANCE: f64 = 1.0e-10;
+/// legitimate criterion rather than the magnitude rule this module exists to remove, and for why
+/// it is not smaller.
+pub const LINEARITY_TOLERANCE: f64 = 0.005 * crate::constants::ANGSTROM_TO_BOHR;
 
 /// A lattice vector is "along" a rotation axis to this relative tolerance. Compares two *geometric*
 /// quantities -- `|w x T|` against `|T|` -- so like [`LINEARITY_TOLERANCE`] it never sees an energy.
@@ -178,6 +187,19 @@ pub struct RigidSubspace {
 impl RigidSubspace {
     /// Build the subspace `projection` asks for, from this molecule's geometry and masses.
     pub fn of(molecule: &Molecule, projection: Projection) -> Result<Self> {
+        Self::in_field(molecule, projection, None)
+    }
+
+    /// [`Self::of`], for a system in a uniform electric field.
+    ///
+    /// The field is one more vector a rotation has to leave alone: `w x f = 0`. What was a rotation about
+    /// any other axis turns the dipole in the field, which is a vibration with a frequency of its own.
+    /// Translations stay, also of an ion, whose energy the field makes linear in them.
+    pub fn in_field(
+        molecule: &Molecule,
+        projection: Projection,
+        field: Option<Vec3>,
+    ) -> Result<Self> {
         let nat = molecule.atoms.len();
         let ndof = 3 * nat;
         let mass = |a: usize| MASS[molecule.atoms[a].z as usize];
@@ -222,19 +244,18 @@ impl RigidSubspace {
         // is nothing to rotate. Decide it before the linearity test, which would otherwise call it
         // linear and try to build two rotations out of nothing.
         let monatomic = nat <= 1;
-        let linear = !monatomic && moments[0] <= LINEARITY_TOLERANCE * scale;
+        // The largest distance of an atom from the line through the centre of mass along `axis`.
+        let spread = |axis: Vec3| d.iter().fold(0.0_f64, |m, r| m.max(axis.cross(*r).norm()));
+        let linear = !monatomic && spread(axes[0]) <= LINEARITY_TOLERANCE;
 
         let n_translations = if projection == Projection::None { 0 } else { 3 };
         let mut rotation_axes: Vec<Vec3> = Vec::new();
         if projection == Projection::Rigid && !monatomic {
-            for axis in admissible_axes(molecule, &axes) {
-                // Degeneracy is per axis, not per molecule: `I_w = sum_A m_A |w x d_A|^2` is the
-                // squared norm of the generator this axis would produce, so zero means the axis
-                // moves nothing and there is nothing to normalize. For a bent molecule this skips
+            for axis in admissible_axes(molecule, &axes, field) {
+                // Degeneracy is per axis, not per molecule. For a bent molecule this skips
                 // nothing; for a linear one it skips the molecular axis; for a chain whose atoms
                 // sit on the lattice vector it skips the only candidate there was.
-                let moment: f64 = (0..nat).map(|a| mass(a) * axis.cross(d[a]).norm2()).sum();
-                if moment > LINEARITY_TOLERANCE * scale {
+                if spread(axis) > LINEARITY_TOLERANCE {
                     rotation_axes.push(axis);
                 }
             }
@@ -387,21 +408,29 @@ impl RigidSubspace {
 ///   it is generally *not* a principal axis; there is only one generator, so there is nothing for a
 ///   principal frame to orthogonalize and no reason to prefer one. Taking the nearest principal
 ///   axis instead would be wrong: a chain rotates about its own lattice vector or not at all.
+/// * **In an electric field** -- the field's own direction, where the lattice admits it.
 /// * **2-D and 3-D** -- empty. Two independent lattice vectors leave no axis parallel to both, and
 ///   `Cell::new` rejects a degenerate pair, so this needs no tolerance.
-fn admissible_axes(molecule: &Molecule, principal: &[Vec3; 3]) -> Vec<Vec3> {
+fn admissible_axes(molecule: &Molecule, principal: &[Vec3; 3], field: Option<Vec3>) -> Vec<Vec3> {
+    let along = |axis: &Vec3| {
+        field.is_none_or(|f| axis.cross(f).norm() <= AXIS_TOLERANCE * axis.norm() * f.norm())
+    };
+    let principal = || match field {
+        None => principal.to_vec(),
+        Some(f) => vec![f.normalized()],
+    };
     let Some(cell) = molecule.cell else {
-        return principal.to_vec();
+        return principal();
     };
     match cell.dim() {
-        0 => principal.to_vec(),
+        0 => principal(),
         1 => {
             let axis = cell.vectors()[0].normalized();
             // Cheap self-check on the claim above rather than a bare `vec![axis]`: the lattice has
             // one vector, so the axis is admissible by construction, but a future `Cell` that
             // stored something else in slot 0 would silently produce a wrong generator.
             debug_assert!(axis.cross(cell.vectors()[0]).norm() <= AXIS_TOLERANCE * axis.norm());
-            vec![axis]
+            Some(axis).filter(along).into_iter().collect()
         }
         _ => Vec::new(),
     }

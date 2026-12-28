@@ -6,6 +6,9 @@
 //! matrix has not achieved anything. So: convergence in the buffer radius first, then the size of
 //! what the method actually stores and solves.
 
+mod ev_units;
+use ev_units::closed_form_gradient;
+use pm7_rs::constants::HARTREE_TO_EV;
 use pm7_rs::dandc::{run_dandc, DandcOptions};
 use pm7_rs::{optimize, run_pm7, Molecule, OptOptions, Pm7Options, Pm7Parameters};
 
@@ -82,7 +85,7 @@ fn params() -> Pm7Parameters {
 
 fn options() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-11,
+        e_tol: 3.7e-13,
         p_tol: 1.0e-9,
         ..Pm7Options::default()
     }
@@ -181,7 +184,8 @@ fn the_density_is_stored_sparsely() {
         let dandc = DandcOptions {
             buffer: 10.0,
             core_size: 6,
-            max_scf: 1,
+            max_scf: 2,
+            p_tol: f64::MAX,
             ..DandcOptions::default()
         };
         let result = run_dandc(&molecule, &params(), &options(), &dandc).expect("D&C SCF");
@@ -216,7 +220,8 @@ fn the_subsystem_size_does_not_grow_with_the_system() {
         let dandc = DandcOptions {
             buffer: 10.0,
             core_size: 6,
-            max_scf: 1,
+            max_scf: 2,
+            p_tol: f64::MAX,
             ..DandcOptions::default()
         };
         let result = run_dandc(&alkane(n), &params(), &options(), &dandc).expect("D&C SCF");
@@ -250,7 +255,7 @@ fn the_gradient_converges_to_the_exact_one_as_the_buffer_grows() {
     // the evidence.
     use pm7_rs::dandc::dandc_derivatives;
     let molecule = alkane(8);
-    let exact = pm7_rs::closed_form_gradient(&molecule, &params(), &options()).expect("exact");
+    let exact = closed_form_gradient(&molecule, &params(), &options()).expect("exact");
 
     let mut errors = Vec::new();
     for buffer in [8.0, 14.0, 22.0, 34.0] {
@@ -267,7 +272,7 @@ fn the_gradient_converges_to_the_exact_one_as_the_buffer_grows() {
             .gradient
             .iter()
             .zip(&exact.gradient)
-            .map(|(a, b)| (*a - *b).norm())
+            .map(|(a, b)| (*a * HARTREE_TO_EV - *b).norm())
             .fold(0.0_f64, f64::max);
         errors.push((buffer, worst));
     }
@@ -382,7 +387,8 @@ fn the_diagonalization_work_grows_linearly() {
         let dandc = DandcOptions {
             buffer: 12.0,
             core_size: 8,
-            max_scf: 1,
+            max_scf: 2,
+            p_tol: f64::MAX,
             ..DandcOptions::default()
         };
         let result = run_dandc(&molecule, &params(), &options(), &dandc).expect("D&C");
@@ -462,7 +468,8 @@ fn a_periodic_cell_is_partitioned_with_buffers_drawn_from_images() {
     let dandc = DandcOptions {
         buffer: 12.0,
         core_size: 3,
-        max_scf: 1,
+        max_scf: 2,
+        p_tol: f64::MAX,
         ..DandcOptions::default()
     };
     let result = run_dandc(&molecule, &params(), &opts, &dandc).expect("periodic D&C");
@@ -506,8 +513,8 @@ fn the_sparse_gradient_matches_the_densified_one() {
     let mut worst = 0.0_f64;
     let mut scale = 1.0e-6_f64;
     for i in 0..molecule.atoms.len() {
-        let want = reference[i] + core[i] + correction[i];
-        let got = mine.gradient[i];
+        let want = reference[i] * HARTREE_TO_EV + core[i] + correction[i];
+        let got = mine.gradient[i] * HARTREE_TO_EV;
         for (a, b) in [(want.x, got.x), (want.y, got.y), (want.z, got.z)] {
             scale = scale.max(a.abs());
             worst = worst.max((a - b).abs());

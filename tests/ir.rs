@@ -12,14 +12,13 @@
 //! stationary geometry and a MOPAC run; and they must be compared as `DIPT` magnitudes rather
 //! than components, since a normal mode's sign is arbitrary and degenerate modes mix freely.
 
+mod ev_units;
+use ev_units::{analytic_hessian, analytic_hessian_with, closed_form_gradient};
 use pm7_rs::constants::{ANGSTROM_TO_BOHR, AU_DIPOLE_TO_DEBYE};
 use pm7_rs::dipole::DipoleTerms;
 use pm7_rs::ir::{dipole_at_coordinate_origin, dipole_derivatives, ir_spectrum};
 use pm7_rs::math::Vec3;
-use pm7_rs::{
-    closed_form_gradient, run_pm7, Atom, ExternalField, Molecule, Pm7Options, Pm7Parameters,
-    ScfReference,
-};
+use pm7_rs::{run_pm7, Atom, ExternalField, Molecule, Pm7Options, Pm7Parameters, ScfReference};
 
 fn at(z: u8, x: f64, y: f64, z_: f64) -> Atom {
     Atom {
@@ -68,7 +67,7 @@ fn methyl() -> Molecule {
 
 fn tight() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-10,
         max_scf: 800,
         ..Default::default()
@@ -381,7 +380,7 @@ fn the_spectrum_reuses_the_hessian_it_reports() {
 /// restructuring did not change a summation order.
 #[test]
 fn retaining_the_response_is_bit_identical() {
-    use pm7_rs::{analytic_hessian, analytic_hessian_with, HessianRequest};
+    use pm7_rs::HessianRequest;
     let params = Pm7Parameters::standard().unwrap();
     for (molecule, multiplicity) in [(water(), 1), (hydrogen_sulfide(), 1), (methyl(), 2)] {
         let mut options = tight();
@@ -415,7 +414,7 @@ fn retaining_the_response_is_bit_identical() {
 /// The retained response really is `∂P/∂R`: check it against a finite difference of the density.
 #[test]
 fn the_orbital_response_reproduces_the_density_derivative() {
-    use pm7_rs::{analytic_hessian_with, HessianRequest};
+    use pm7_rs::HessianRequest;
     let params = Pm7Parameters::standard().unwrap();
     let options = tight();
     let h = 1.0e-4;

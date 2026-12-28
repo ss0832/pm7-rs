@@ -15,9 +15,7 @@
 //! **Ordinary closed shells are left exactly alone.** Water, methane and benzene are minima in both
 //! channels, so nothing moves — which is the property that makes the option safe to switch on.
 //!
-//! **CuCl and AgCl are not instabilities.** Both channels come back positive, which is what put the
-//! 5.18 and 3.82 kcal/mol gaps against MOPAC into `docs/fidelity.md` as a value residual rather
-//! than a basin problem.
+//! **CuCl and AgCl are minima too**, with a d shell in the space the analysis searches.
 
 use pm7_rs::math::Vec3;
 use pm7_rs::stability::ScfStability;
@@ -27,7 +25,7 @@ fn options(stability: ScfStability) -> Pm7Options {
     Pm7Options {
         stability,
         p_tol: 1.0e-10,
-        e_tol: 1.0e-11,
+        e_tol: 3.7e-13,
         max_scf: 400,
         ..Pm7Options::default()
     }
@@ -86,7 +84,7 @@ fn main() {
                 if moved.abs() < 1e-9 {
                     ""
                 } else {
-                    " ** MOVED **"
+                    ", after leaving the default solution"
                 }
             )
         } else if moved > 1.0e-6 {

@@ -13,8 +13,11 @@ fn binary() -> &'static str {
 }
 
 fn scratch(name: &str, contents: &str) -> PathBuf {
+    // A file of its own for every call: the tests run side by side, and one may read while another writes.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut path = std::env::temp_dir();
-    path.push(format!("pm7_cli_{name}"));
+    path.push(format!("pm7_cli_{}_{call}_{name}", std::process::id()));
     std::fs::write(&path, contents).expect("write scratch file");
     path
 }
@@ -268,11 +271,17 @@ fn an_external_field_changes_the_energy_and_is_reported() {
         "energy",
         path.to_str().unwrap(),
         "--field",
-        "0.5,0,0",
+        "0.01,0,0",
         "--json",
     ]);
     assert!(ok, "{err}");
     assert!(fielded.contains("\"field_ev\""), "{fielded}");
+    // 0.01 atomic units is 0.514 V/Å.
+    let energy = |text: &str| -> f64 {
+        let rest = text.split("\"field_hartree\":").nth(1).unwrap();
+        rest[..rest.find([',', '}']).unwrap()].parse().unwrap()
+    };
+    assert!(energy(&fielded).abs() > 1.0e-3, "{fielded}");
     assert!(plain != fielded, "the field must change the answer");
     assert!(!plain.contains("\"field_ev\""), "no field, no key");
 }
@@ -548,5 +557,82 @@ fn following_a_triplet_instability_warns_that_the_answer_became_unrestricted() {
         energy(&checked),
         energy(&out),
         "`follow` must reach a different (lower) solution than `check` leaves standing"
+    );
+}
+
+#[test]
+fn the_lo_to_term_is_added_at_a_reciprocal_lattice_vector_too() {
+    let path = scratch(
+        "lif_lo_to.xyz",
+        "2\nLattice=\"0 2.01 2.01 2.01 0 2.01 2.01 2.01 0\" pbc=\"T T T\"\nLi 0 0 0\nF 2.01 2.01 2.01\n",
+    );
+    for mode in [
+        vec!["dfpt", "--kpoints", "2", "2", "2"],
+        vec!["phonons", "--supercell", "2", "2", "2"],
+    ] {
+        let mut args = vec![mode[0], path.to_str().unwrap()];
+        args.extend(&mode[1..]);
+        args.extend(["--lo-to", "1,0,0", "--qpoints", "0,0,0", "1,0,0", "--json"]);
+        let (ok, out, err) = run(&args);
+        assert!(ok, "{args:?} failed: {err}");
+        assert_eq!(
+            out.matches("frequencies_cm_lo_to").count(),
+            2,
+            "one split spectrum for each of the two names of the zone centre:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn a_stress_is_named_after_what_it_is_per() {
+    let sheet = scratch(
+        "bn_sheet_stress.xyz",
+        "2\nLattice=\"2.5 0 0 -1.25 2.165 0 0 0 20\" pbc=\"T T F\"\nB 0 0 0\nN 0 1.443 0\n",
+    );
+    let (ok, out, err) = run(&["stress", sheet.to_str().unwrap(), "--json"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("\"stress_hartree_per_bohr2\""), "{out}");
+    assert!(!out.contains("\"stress_hartree_per_bohr3\""), "{out}");
+    assert!(
+        out.contains("\"stress_ev_per_bohr3\""),
+        "the 0.2.4 name:\n{out}"
+    );
+}
+
+#[test]
+fn orbitals_reports_the_stability_it_was_asked_for() {
+    let path = scratch("h2_far.xyz", "2\n\nH 0 0 0\nH 0 0 4\n");
+    let args = ["orbitals", path.to_str().unwrap(), "--stability", "check"];
+    let (ok, out, _) = run(&args);
+    assert!(ok && out.contains("SCF stability: NOT a minimum"), "{out}");
+    let (ok, out, _) = run(&[&args[..], &["--json"]].concat());
+    assert!(ok && out.contains("\"stability\":{"), "{out}");
+}
+
+#[test]
+fn numbers_may_be_separated_by_spaces_and_smearing_goes_by_its_long_name() {
+    let path = scratch("li_atom.xyz", "1\n\nLi 0 0 0\n");
+    let energy = |cell: &str, smearing: &str| {
+        let (ok, out, err) = run(&[
+            "energy",
+            path.to_str().unwrap(),
+            "--cell",
+            cell,
+            "--kpoints",
+            "3",
+            "3",
+            "3",
+            "--multiplicity",
+            "2",
+            "--smearing",
+            smearing,
+            "0.004",
+        ]);
+        assert!(ok, "{err}");
+        out
+    };
+    assert_eq!(
+        energy("3.5,0,0,0,3.5,0,0,0,3.5", "fermi"),
+        energy("3.5 0 0  0 3.5 0  0, 0, 3.5", "fermi-dirac")
     );
 }

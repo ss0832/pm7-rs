@@ -15,6 +15,9 @@ The following source modules are Rust translations of the corresponding MOPAC v2
 - `src/overlap_d.rs` — d-orbital diatomic Slater overlaps (`src/integrals/{diat,coe,bfn}.F90`).
 - `src/dispersion.rs` — PM7 post-SCF dispersion (`src/corrections/H_bond_correction_PM6_DH_Dispersion.F90`); references Korth, Pitoňák, Řezáč & Hobza, *J. Chem. Theory Comput.* **6**, 344 (2010).
 - `src/hbond.rs` — PM7 post-SCF hydrogen-bond correction ("EH+"), from `src/corrections/Hydrogen_bond_corrections.F90` (`all_h_bonds`/`find_XH_bonds`/`find_H__Y_bonds`/`setup_DH_Plus`), `H_bond_correction_bits.F90`, and `H_bond_correction_EH_plus.F90`, with the geometry primitives `src/geometry/{bangle,dihed,dang}.F90`; references M. Korth, *J. Chem. Theory Comput.* **6**, 3808 (2010).
+- `src/overlap.rs` — s/p diatomic Slater overlaps (`src/integrals/diat.F90`).
+- `src/mm_corrections.rs` — the C≡C and Si–O–H corrections (`C_triple_bond_C` and `Si_O_H_correction`,
+  `src/corrections/set_up_dentate.F90`).
 - `src/hh_rep.rs` — PM7-HH hydrogen–hydrogen repulsion (`src/corrections/` `energy_corr_hh_rep`).
 - Sparkle `eheat_sparkles` reference heats in `src/params.rs` are from `src/models/parameters_C.F90`.
 - `src/field.rs` — the uniform external electric field, in MOPAC's `FIELD=(x,y,z)` volts/Ångström
@@ -45,13 +48,12 @@ PM7 is described by J. J. P. Stewart, *J. Mol. Model.* **19**, 1 (2013).  Parame
 
 ### Periodic boundary conditions
 
-The periodic implementation was written against the same pinned MOPAC v23.2.5 tree, chiefly for
-the MOPAC-compatibility mode, which reproduces MOPAC's own solid-state numbers rather than being
-an independent formulation:
+The periodic implementation is this project's own. Three parts of it follow the same pinned MOPAC
+v23.2.5 tree:
 
-- `src/pbc/trunc.rs` — MOPAC's truncated image sum, its asymmetric treatment of `J` (all images)
-  versus `K` (nearest image only), and the `trunk`/`derp` distance compression
+- `src/pbc/trunc.rs` — the `trunk`/`derp` distance compression of MOPAC's truncated image sum
   (`src/SCF/hcore.F90:220-233`, `src/integrals/solrot.F90:75-105`, `src/derivatives/dcart.F90:459-501`).
+  No calculation uses it: MOPAC's lattice sum is not implemented here.
 - `src/pbc/kpoints.rs`, `src/scf_pbc.rs` — the Born–von Kármán supercell construction MOPAC builds
   with `makpol` (`src/makpol/*`), used here as the equivalence a k mesh is tested against rather
   than as the sampling method itself.

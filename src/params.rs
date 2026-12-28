@@ -185,6 +185,19 @@ impl Pm7Parameters {
         )
     }
 
+    /// Whether this molecule's two-centre integrals go through the MNDO/d kernel.
+    ///
+    /// One d-bearing atom sends **every** pair there, so that `H_core` mixes no rotation frames.
+    /// So does helium: MOPAC's `spcore` leaves the attraction of its p shell to the other cores
+    /// out (`if (ni >= 3)`), and only the MNDO/d kernel carries that rule.
+    pub fn uses_d_kernel(&self, molecule: &crate::system::Molecule) -> bool {
+        molecule.atoms.iter().any(|a| {
+            self.element(a.z)
+                .map(|e| e.n_orb == 9 || e.z == 2)
+                .unwrap_or(false)
+        })
+    }
+
     pub fn element(&self, z: u8) -> Result<&Pm7Element> {
         self.elements.get(&z).ok_or(Pm7Error::MissingElement(z))
     }
@@ -242,6 +255,11 @@ impl Pm7Parameters {
             if zeta_s == 0.0 && beta_s == 0.0 {
                 continue;
             }
+            // MOPAC keeps two of its pseudo-elements in the slots of real ones: 98 is "Mithril",
+            // a test element, and 102 the capped bond. Neither is californium or nobelium.
+            if matches!(z, 98 | 102) {
+                continue;
+            }
             let value_of = |name: &str| -> Result<f64> { get_f64(&row, col(name)?, name) };
             let ios = get_u8(&row, col("ios")?, "ios")?;
             let iop = get_u8(&row, col("iop")?, "iop")?;
@@ -255,14 +273,27 @@ impl Pm7Parameters {
             } else {
                 1
             };
-            let g_ss = value_of("g_ss")?;
-            let g_pp = value_of("g_pp")?;
-            let g_p2 = value_of("g_p2")?;
-            let h_sp = value_of("h_sp")?;
+            let zsn = value_of("zsn")?;
+            let zpn = value_of("zpn")?;
+            let zdn = value_of("zdn")?;
+            // For a transition metal the one-centre s/p integrals are not parameters: MOPAC
+            // regenerates them from `zsn`/`zpn` (`calpar.F90` -> `sp_two_electron`). The table
+            // carries the same numbers rounded to six decimals, which is not the same thing.
+            let (g_ss, g_sp, g_pp, g_p2, h_sp) = match crate::mndod::sp_two_electron(z, zsn, zpn) {
+                Some(values) => values,
+                None => (
+                    value_of("g_ss")?,
+                    value_of("g_sp")?,
+                    value_of("g_pp")?,
+                    value_of("g_p2")?,
+                    value_of("h_sp")?,
+                ),
+            };
             let n = get_u8(&row, col("n")?, "n")?;
             let (dd, qq, rho1, rho2) = if n_orb >= 4 {
-                let dd = dd_charge_sep(n, zeta_s, zeta_p.max(0.3));
-                let qq = qq_charge_sep(n, zeta_p.max(0.3));
+                let qn = charge_separation_quantum_number(z);
+                let dd = dd_charge_sep(qn, zeta_s, zeta_p.max(0.3));
+                let qq = qq_charge_sep(qn, zeta_p.max(0.3));
                 let rho1 = additive_rho1(h_sp.max(1.0e-7), dd);
                 let rho2 = additive_rho2((0.5 * (g_pp - g_p2)).max(0.1), qq);
                 (dd, qq, rho1, rho2)
@@ -293,15 +324,11 @@ impl Pm7Parameters {
                 + u_dd * f64::from(iod)
                 + g_ss * gssc
                 + g_pp * gppc
-                + value_of("g_sp")? * gspc
+                + g_sp * gspc
                 + g_p2 * gp2c
                 + h_sp * hspc;
-            let g_sp = value_of("g_sp")?;
             let beta_p = value_of("beta_p")?;
             let beta_d = value_of("beta_d")?;
-            let zsn = value_of("zsn")?;
-            let zpn = value_of("zpn")?;
-            let zdn = value_of("zdn")?;
             let f0sd = value_of("f0sd")?;
             let g2sd = value_of("g2sd")?;
             let poc = value_of("poc")?;
@@ -495,6 +522,31 @@ impl Pm7Parameters {
                     get_f64(&row, column(&header, &format!("g3_{slot}"))?, "g3")?,
                 ));
             }
+            let rho0 = PM7_EV / (2.0 * g_ss);
+            // A Sparkle has no orbitals, but its partner may have d orbitals, and the MNDO/d
+            // kernel reads the monopole additive terms (`po(1)`, `po(9)`) of *both* atoms.
+            let dshell = crate::mndod::derive_dshell(&crate::mndod::DShellInput {
+                z,
+                zsn: 0.0,
+                zpn: 0.0,
+                zdn: 0.0,
+                zeta_s: 0.0,
+                zeta_p: 0.0,
+                zeta_d: 0.0,
+                f0sd: 0.0,
+                g2sd: 0.0,
+                g_ss,
+                g_sp: 0.0,
+                h_sp: 0.0,
+                g_pp: 0.0,
+                g_p2: 0.0,
+                poc: 0.0,
+                rho0,
+                rho1: 0.0,
+                rho2: 0.0,
+                dd: 0.0,
+                qq: 0.0,
+            });
             self.elements.insert(
                 z,
                 Pm7Element {
@@ -528,7 +580,7 @@ impl Pm7Parameters {
                     poc: 0.0,
                     polvol: 0.0,
                     gauss,
-                    rho0: PM7_EV / (2.0 * g_ss),
+                    rho0,
                     dd: 0.0,
                     qq: 0.0,
                     rho1: 0.0,
@@ -536,7 +588,7 @@ impl Pm7Parameters {
                     e_isol: 0.0,
                     eheat_ev: eheat_kcal * KCAL_TO_EV,
                     is_sparkle: true,
-                    dshell: None,
+                    dshell: Some(dshell),
                 },
             );
         }
@@ -599,6 +651,24 @@ fn get_u8(row: &[String], index: usize, name: &str) -> Result<u8> {
         .ok_or_else(|| Pm7Error::MissingParameter(name.into()))?
         .parse::<u8>()
         .map_err(|_| Pm7Error::InvalidInput(format!("invalid {name} value")))
+}
+
+/// The quantum number MOPAC's `calpar.F90` uses for the charge separations (`nspqn`).
+///
+/// It is the period of the element, for the noble gases too. The `n` column of the parameter
+/// table is the *overlap* quantum number, in which a noble gas's s shell belongs to the next
+/// period (Ne: 3s, Ar: 4s); using that one here shifts every dipole and quadrupole integral of
+/// Ne, Ar, Kr and Xe.
+fn charge_separation_quantum_number(z: u8) -> u8 {
+    match z {
+        0..=2 => 1,
+        3..=10 => 2,
+        11..=18 => 3,
+        19..=36 => 4,
+        37..=54 => 5,
+        55..=86 => 6,
+        _ => 0,
+    }
 }
 
 /// MOPAC `ddpo.F90`: s-p dipole charge separation in Bohr.

@@ -7,10 +7,12 @@
 //! energy → gradient → Hessian with an independent check at each link, rather than one analytic
 //! expression validated against another written from the same notes.
 
+mod ev_units;
+use ev_units::{analytic_hessian, dynamical_matrix_ev, force_constants_ev, numerical_hessian};
 use pm7_rs::cell::Cell;
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::PbcOptions;
-use pm7_rs::{analytic_hessian, numerical_hessian, run_pm7, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{run_pm7, Molecule, Pm7Options, Pm7Parameters};
 
 fn params(method: &str) -> Pm7Parameters {
     Pm7Parameters::method(method.parse().unwrap()).unwrap()
@@ -25,7 +27,7 @@ fn options(method: &str) -> Pm7Options {
         method: method.parse().unwrap(),
         // The reference is a finite difference of the gradient, so the SCF has to be converged
         // well past the difference itself or the comparison measures SCF noise.
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-10,
         pbc: Some(PbcOptions::default()),
         ..Pm7Options::default()
@@ -319,14 +321,14 @@ fn the_acoustic_sum_rule_survives_the_supercell_slicing() {
     // constant.
     let mut fc = pm7_rs::force_constants(&ch2_chain(), &params("pm7"), &options("pm7"), [2, 1, 1])
         .expect("force constants");
-    let raw = fc.acoustic_residual();
+    let raw = fc.acoustic_residual() * pm7_rs::constants::HARTREE_TO_EV;
     assert!(
         raw < 5.0e-3,
         "acoustic sum rule violated by {raw:.3e} eV/Bohr² after slicing the supercell Hessian"
     );
     // And the projection has to actually remove it.
     fc.enforce_acoustic_sum_rule();
-    let projected = fc.acoustic_residual();
+    let projected = fc.acoustic_residual() * pm7_rs::constants::HARTREE_TO_EV;
     assert!(
         projected < 1.0e-12,
         "enforcing the acoustic sum rule left {projected:.3e} eV/Bohr² behind"
@@ -424,12 +426,13 @@ fn a_k_mesh_gives_the_zone_centre_response_rather_than_an_error() {
     )
     .unwrap();
 
-    assert_eq!(hessian.rows, response.force_constants.n);
+    let response = force_constants_ev(&response.force_constants);
+    assert_eq!(hessian.rows, response.n);
     let mut worst = 0.0_f64;
     let mut scale = 0.0_f64;
     for i in 0..hessian.rows {
         for j in 0..hessian.cols {
-            let (re, _) = response.force_constants.get(i, j);
+            let (re, _) = response.get(i, j);
             worst = worst.max((hessian[(i, j)] - re).abs());
             scale = scale.max(re.abs());
         }
@@ -532,7 +535,7 @@ fn the_zone_centre_polarization_vectors_are_the_modes_they_claim_to_be() {
     );
 
     // Alignment: `D e_n` is `lambda_n e_n`, with `lambda` recovered from the reported frequency.
-    let d = fc.dynamical_matrix([0.0, 0.0, 0.0]);
+    let d = dynamical_matrix_ev(&fc.dynamical_matrix([0.0, 0.0, 0.0]));
     let scale = pm7_rs::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM;
     let mut worst_residual = 0.0_f64;
     for column in 0..n {

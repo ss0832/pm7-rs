@@ -44,20 +44,21 @@
 //!
 //! # Scope
 //!
-//! Closed-shell (RHF), `PbcMode::Ewald`, 1-D, 2-D and 3-D. The k mesh must be an explicit
-//! Monkhorst–Pack grid — `KMesh::Gamma` does not build the translation-resolved Hamiltonian this
-//! needs, so use `KMesh::grid(1, 1, 1)` for a Γ-sampled calculation.
+//! Restricted and unrestricted, 1-D, 2-D and 3-D, on any uniform mesh. Phonons of insulators and of
+//! smeared metals; Born charges and dielectric tensors of insulators, since a metal screens a uniform
+//! field completely. A gapless cell without smearing is refused: `Δf/Δε` is a `0/0` there.
 
 use crate::basis::Basis;
 use crate::cmatrix::CMatrix;
+use crate::constants::{AMU_TO_ELECTRON_MASS, EV_TO_HARTREE, HARTREE_TO_EV};
 use crate::error::{Pm7Error, Result};
 use crate::hamiltonian::CoreHamiltonian;
 use crate::linalg::Matrix;
-use crate::math::Vec3;
+use crate::math::{worst, Vec3};
 use crate::params::Pm7Parameters;
-use crate::pbc::{KPoint, PairList, PbcMode, PbcOptions};
+use crate::pbc::{KPoint, PbcMode, PbcOptions};
 use crate::scf::{Pm7Options, Pm7Result};
-use crate::scf_pbc::BlochBlocks;
+use crate::scf_pbc::{BlochBlocks, Sampling};
 use crate::system::Molecule;
 
 /// Complex translation-resolved blocks: the perturbation's analogue of [`BlochBlocks`].
@@ -67,19 +68,29 @@ pub struct ComplexBlocks {
     im: BlochBlocks,
 }
 
+/// `into += (cos + i sin) m`.
+fn add_turned(into: &mut CMatrix, m: &CMatrix, (cos, sin): (f64, f64)) {
+    let values = into.re.iter_mut().zip(&mut into.im);
+    for ((re, im), (x, y)) in values.zip(m.re.iter().zip(&m.im)) {
+        *re += x * cos - y * sin;
+        *im += x * sin + y * cos;
+    }
+}
+
 impl ComplexBlocks {
     fn new(translations: Vec<[i32; 3]>, nao: usize) -> Result<Self> {
+        let re = BlochBlocks::new(translations, nao)?;
         Ok(Self {
-            re: BlochBlocks::new(translations.clone(), nao)?,
-            im: BlochBlocks::new(translations, nao)?,
+            im: re.zeros_like(),
+            re,
         })
     }
 
     fn zeros_like(other: &Self) -> Self {
-        let mut out = other.clone();
-        out.re.clear();
-        out.im.clear();
-        out
+        Self {
+            re: other.re.zeros_like(),
+            im: other.im.zeros_like(),
+        }
     }
 
     /// Add `value` (as `[re, im]`) to element `(row, col)` of the block at `t`, ignoring
@@ -128,6 +139,47 @@ impl ComplexBlocks {
         out
     }
 
+    /// [`Self::at_k`] at every point of `sampling`.
+    fn at_points(&self, sampling: &Sampling) -> Vec<CMatrix> {
+        let n = self.re.nao();
+        let mut of_class = vec![CMatrix::zeros(n); sampling.classes.len()];
+        for (index, &class) in sampling.class_of.iter().enumerate() {
+            let (re, im) = self.at(index);
+            let sum = &mut of_class[class];
+            for (into, from) in [(&mut sum.re, re), (&mut sum.im, im)] {
+                for (x, y) in into.iter_mut().zip(from.as_slice()) {
+                    *x += y;
+                }
+            }
+        }
+        sampling
+            .phases
+            .iter()
+            .map(|phases| {
+                let mut out = CMatrix::zeros(n);
+                for (block, &phase) in of_class.iter().zip(phases) {
+                    add_turned(&mut out, block, phase);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// `Σ_k w e^{−ik·T} M(k)` in every block, over the points of `sampling`.
+    fn set_from_points(&mut self, sampling: &Sampling, at_k: &[CMatrix], weight: f64) {
+        let mut sum = vec![CMatrix::zeros(self.re.nao()); sampling.classes.len()];
+        for (m, phases) in at_k.iter().zip(&sampling.phases) {
+            for (block, &(cos, sin)) in sum.iter_mut().zip(phases) {
+                add_turned(block, m, (weight * cos, -weight * sin));
+            }
+        }
+        for (index, &class) in sampling.class_of.iter().enumerate() {
+            let (re, im) = (self.re.block_mut(index), self.im.block_mut(index));
+            re.as_mut_slice().copy_from_slice(&sum[class].re);
+            im.as_mut_slice().copy_from_slice(&sum[class].im);
+        }
+    }
+
     fn translations(&self) -> &[[i32; 3]] {
         self.re.translations()
     }
@@ -139,11 +191,15 @@ impl ComplexBlocks {
         (r * r + i * i).sqrt()
     }
 
-    /// `w·self + (1 − w)·other`.
-    fn mixed(&self, other: &Self, w: f64) -> Self {
-        Self {
-            re: crate::scf_pbc::mix_blocks(&other.re, &self.re, w),
-            im: crate::scf_pbc::mix_blocks(&other.im, &self.im, w),
+    /// `self += factor · other`.
+    fn add_scaled(&mut self, other: &Self, factor: f64) {
+        for (into, from) in [(&mut self.re, &other.re), (&mut self.im, &other.im)] {
+            for index in 0..into.len() {
+                let from = from.block(index).as_slice();
+                for (x, y) in into.block_mut(index).as_mut_slice().iter_mut().zip(from) {
+                    *x += factor * y;
+                }
+            }
         }
     }
 
@@ -182,7 +238,7 @@ impl ComplexBlocks {
 /// The dynamical matrix at one wavevector, plus what it took to get there.
 #[derive(Clone, Debug)]
 pub struct DfptResult {
-    /// Force-constant matrix `D(q)`, `3N × 3N`, Hermitian, in eV/Bohr².
+    /// Force-constant matrix `D(q)`, `3N × 3N`, Hermitian, in Hartree/Bohr².
     pub force_constants: CMatrix,
     /// Atomic masses in amu, for mass weighting.
     pub masses: Vec<f64>,
@@ -219,20 +275,10 @@ pub struct DfptResult {
 }
 
 impl DfptResult {
-    /// Mass-weighted dynamical matrix in eV/(Å²·amu) — the same units
+    /// Mass-weighted dynamical matrix in atomic units, Hartree/(Bohr²·mₑ) — the same units
     /// [`crate::hessian_pbc::ForceConstants::dynamical_matrix`] returns.
     pub fn dynamical_matrix(&self) -> CMatrix {
-        let n = self.force_constants.n;
-        let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
-        let mut out = CMatrix::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                let w = a0_sq / (self.masses[i / 3] * self.masses[j / 3]).sqrt();
-                let (re, im) = self.force_constants.get(i, j);
-                out.set(i, j, re * w, im * w);
-            }
-        }
-        out
+        crate::hessian_pbc::mass_weighted(&self.force_constants, &self.masses)
     }
 
     /// Phonon frequencies in cm⁻¹, ascending; a negative value is an imaginary mode.
@@ -250,7 +296,7 @@ impl DfptResult {
         crate::hessian_pbc::phonon_modes(&self.dynamical_matrix(), &self.masses)
     }
 
-    /// `Phi(q) + Phi^NA(q_hat)` in eV/Bohr², **before** mass weighting (convention C-7).
+    /// `Phi(q) + Phi^NA(q_hat)` in Hartree/Bohr², **before** mass weighting (convention C-7).
     ///
     /// The caller supplies `q_hat`; nothing is added implicitly. The `q -> 0` limit of the
     /// macroscopic field is **direction dependent**, so there is no such thing as "the" LO–TO
@@ -261,7 +307,7 @@ impl DfptResult {
     /// in `Phi(q)` through the Ewald sum, and adding this term as well would double-count it, so a
     /// non-zero `q` is refused rather than quietly corrected twice.
     pub fn force_constants_with_lo_to(&self, na: &NonAnalytic, q_hat: [f64; 3]) -> Result<CMatrix> {
-        if self.q_frac.iter().any(|c| c.abs() > 1.0e-12) {
+        if self.q_frac.iter().any(|c| (c - c.round()).abs() > 1.0e-9) {
             return Err(Pm7Error::InvalidInput(format!(
                 "the non-analytic term is the q -> 0 limit and belongs only at the zone centre; \
                  this result is at q = {:?}, where the macroscopic field is already inside the \
@@ -294,28 +340,7 @@ impl DfptResult {
     /// whole observable content of the splitting.
     pub fn frequencies_cm_lo_to(&self, na: &NonAnalytic, q_hat: [f64; 3]) -> Result<Vec<f64>> {
         let phi = self.force_constants_with_lo_to(na, q_hat)?;
-        let n = phi.n;
-        let a0_sq = crate::constants::ANGSTROM_TO_BOHR * crate::constants::ANGSTROM_TO_BOHR;
-        let mut dynamical = CMatrix::zeros(n);
-        for i in 0..n {
-            for j in 0..n {
-                let w = a0_sq / (self.masses[i / 3] * self.masses[j / 3]).sqrt();
-                let (re, im) = phi.get(i, j);
-                dynamical.set(i, j, re * w, im * w);
-            }
-        }
-        let (eigenvalues, _) = dynamical.hermitian_eigen()?;
-        Ok(eigenvalues
-            .into_iter()
-            .map(|lambda| {
-                let w = lambda.abs().sqrt() * crate::hessian::SQRT_EV_PER_ANG2_AMU_TO_CM;
-                if lambda < 0.0 {
-                    -w
-                } else {
-                    w
-                }
-            })
-            .collect())
+        crate::hessian_pbc::frequencies_of(&crate::hessian_pbc::mass_weighted(&phi, &self.masses))
     }
 }
 
@@ -370,7 +395,7 @@ pub struct DfptOptions {
     pub max_iterations: usize,
     /// Convergence threshold on the response density, RMS.
     pub tolerance: f64,
-    /// Linear mixing factor for the response density.
+    /// How much of the remaining residual each accelerated step takes.
     ///
     /// The **first** rung of a damping ladder, not the only one: if the iteration diverges the
     /// solver retries with progressively heavier damping before giving up. See `solve_one`.
@@ -384,6 +409,19 @@ pub struct DfptOptions {
     ///
     /// Set it to `false` only to inspect a failure — the result is not a physical answer.
     pub require_convergence: bool,
+}
+
+impl DfptOptions {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [("mixing", self.mixing), ("tolerance", self.tolerance)] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(Pm7Error::InvalidInput(format!(
+                    "the {name} of the response iteration must be finite and positive, not {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for DfptOptions {
@@ -432,69 +470,59 @@ fn check_converged(
 /// very sharp invariant: a phase error, an index transposition or a diverged response all break it
 /// long before the frequencies look obviously wrong.
 fn hermiticity(m: &CMatrix) -> (f64, f64) {
-    let (mut worst, mut scale) = (0.0_f64, 0.0_f64);
+    let (mut violation, mut scale) = (0.0_f64, 0.0_f64);
     for i in 0..m.n {
         for j in 0..m.n {
             let (a, b) = m.get(i, j);
             let (c, d) = m.get(j, i);
-            worst = worst.max((a - c).abs()).max((b + d).abs());
-            scale = scale.max(a.abs()).max(b.abs());
+            violation = worst(worst(violation, (a - c).abs()), (b + d).abs());
+            scale = worst(worst(scale, a.abs()), b.abs());
         }
     }
-    (worst, scale)
+    (violation, scale)
 }
 
-/// Say so when `q` is finer than the k mesh can represent.
+/// `q` moved into the first zone, component by component into `[-½, ½)`, with anything within
+/// `1e-9` of the zone centre put exactly on it.
 ///
-/// The response couples `k` with `k + q`. An `n₁ × n₂ × n₃` mesh samples the zone in steps of
-/// `1/nᵢ`, so a `q` well inside one step asks the sampling to distinguish two points it cannot
-/// tell apart, and the answer degrades smoothly towards meaningless — while still reporting
-/// `converged: true`, because the *linear solve* did converge. It converged to the answer for a
-/// question the mesh could not pose.
-///
-/// Measured on LiF at `q = 1/160` along `a₁`, as `max_A |Σ_B Φ_{Aα,Bβ}(q)|`, which the formalism
-/// requires to vanish as `q → 0`:
-///
-/// | mesh | residue |
-/// |---|---|
-/// | 3³ | 2.96e-1 |
-/// | 5³ | 6.75e-2 |
-/// | 7³ | 3.21e-2 |
-///
-/// It converges away, so this is a sampling limit and not a defect in the construction —
-/// `tests/dfpt_long_wavelength.rs` pins both that and the identities that stay exact throughout.
-/// But nothing said so, and a caller who asks for a long-wavelength phonon on a coarse mesh gets
-/// a plausible number with no indication that the mesh, not the physics, produced it.
-///
-/// A warning rather than an error: there is no sharp threshold, only a degradation, and refusing
-/// would break the legitimate case of a deliberately coarse survey. It goes to stderr and can be
-/// silenced with `PM7_QUIET`.
-fn warn_if_q_outruns_the_mesh(pbc: &PbcOptions, q_frac: [f64; 3]) {
-    if std::env::var_os("PM7_QUIET").is_some() {
-        return;
-    }
-    let divisions = pbc.kmesh.divisions();
-    for (axis, &n) in divisions.iter().enumerate() {
-        let q = q_frac[axis].abs();
-        // Nothing to say about the zone centre, which is exact, or about a `q` the mesh resolves.
-        if q <= 0.0 || n == 0 {
+/// A component along a direction with no period has no meaning — there is no reciprocal vector for
+/// it to be a fraction of — and is refused rather than dropped.
+pub(crate) fn first_zone(q_frac: [f64; 3], cell: &crate::cell::Cell) -> Result<[f64; 3]> {
+    let dim = cell.dim();
+    let given = cell.as_given(q_frac);
+    let mut q = [0.0; 3];
+    for (axis, (out, &x)) in q.iter_mut().zip(&q_frac).enumerate() {
+        if !x.is_finite() {
+            return Err(Pm7Error::InvalidInput(format!(
+                "the wavevector {given:?} is not finite"
+            )));
+        }
+        if axis >= dim {
+            if x != 0.0 {
+                return Err(Pm7Error::InvalidInput(format!(
+                    "the wavevector {given:?} has a component along axis {}, but this cell \
+                     has only {dim} periodic direction(s); a wavevector lives in the reciprocal \
+                     lattice and must be zero there",
+                    cell.given_axis(axis)
+                )));
+            }
             continue;
         }
-        let step = 1.0 / n as f64;
-        if q < 0.5 * step {
-            eprintln!(
-                "pm7-rs: q = {q:.6} along axis {axis} is finer than half the k-mesh step \
-                 {step:.6} ({n} divisions). The response couples k with k+q, so the mesh cannot \
-                 resolve this wavevector and the long-wavelength limit will be wrong by an amount \
-                 that shrinks only when the mesh is refined. Use at least {} divisions on this \
-                 axis, or a larger q. Set PM7_QUIET to silence this.",
-                (1.0 / q).ceil() as usize
-            );
-        }
+        let r = x - (x + 0.5).floor();
+        *out = if r.abs() < 1.0e-9 { 0.0 } else { r };
     }
+    Ok(q)
 }
 
 /// The dynamical matrix at `q_frac` (fractional reciprocal coordinates) by perturbation theory.
+///
+/// `q` and `q + G` are the same wavevector and give the same matrix. A **metal** — a cell whose
+/// bands cross the Fermi level — needs [`PbcOptions::smearing`], and is then handled at every
+/// wavevector including the zone centre: the response weights each pair of states by `Δf/Δε`, takes
+/// the limit `f′(ε)` where the two are degenerate, and at `q = 0` includes the shift of the Fermi
+/// level that keeps the electron count fixed (de Gironcoli, *Phys. Rev. B* **51**, 6773 (1995)). The
+/// result is the second derivative of the electronic **free** energy, which is what the analytic
+/// forces of a smeared run are the first derivative of.
 pub fn dynamical_matrix_dfpt(
     molecule: &Molecule,
     params: &Pm7Parameters,
@@ -507,6 +535,10 @@ pub fn dynamical_matrix_dfpt(
             "perturbation theory needs a periodic system; this molecule has no cell".into(),
         )
     })?;
+    // `D(q + G) = D(q)`, so the work is done at the representative in the first zone. What is left
+    // of a reciprocal-lattice vector is then exactly zero, and everything that has to know "is this
+    // the zone centre" asks one question of one number.
+    let q = first_zone(q_frac, &cell)?;
     let pbc = options.pbc_for(molecule).expect("cell implies pbc options");
     if pbc.mode != PbcMode::Ewald {
         // Naming the flag matters more here than it looks. This refusal is reached from `dfpt`,
@@ -515,13 +547,8 @@ pub fn dynamical_matrix_dfpt(
         // meets. Saying only "the perturbation solver needs the Ewald periodic mode" leaves them
         // to work out that `--pbc-mode` is the knob and that dropping it is the fix.
         return Err(Pm7Error::InvalidInput(
-            "`--pbc-mode mopac` (`pbc_mode=\"mopac\"`) cannot be perturbed: the perturbation \
-             solver differentiates the long-range lattice sum, and MOPAC-compatibility mode \
-             replaces that sum with a finite cluster truncation, which has no derivative to take. \
-             Drop the flag — `ewald` is the default, and is the mode every response, stress and \
-             phonon in this crate is built on. MOPAC-compatibility mode exists to reproduce \
-             MOPAC's own solid-state energies, and is Gamma-only and stress-free for the same \
-             reason."
+            "`--pbc-mode mopac` (`pbc_mode=\"mopac\"`) cannot be perturbed: PbcMode::MopacCluster is \
+             not implemented. Drop the flag — `ewald` is the default and the only mode."
                 .into(),
         ));
     }
@@ -529,14 +556,8 @@ pub fn dynamical_matrix_dfpt(
     // `grid(1, 1, 1)` is the same sampling and does. Promote rather than refuse: telling a caller
     // to write a different spelling of the thing they already asked for is a worse error message
     // than no error at all.
-    let mut pbc = pbc;
-    if matches!(pbc.kmesh, crate::pbc::KMesh::Gamma) {
-        pbc.kmesh = crate::pbc::KMesh::grid(1, 1, 1);
-    }
-    let pbc = pbc;
-    let mut options = options.clone();
-    options.pbc = Some(pbc.clone());
-    let options = &options;
+    let on_a_mesh = OnAMesh::of(molecule, params, options, pbc)?;
+    let (options, pbc) = (&on_a_mesh.options, on_a_mesh.pbc.clone());
 
     let basis = Basis::build(molecule, params)?;
     let core = crate::hamiltonian::build_core_periodic_field(
@@ -547,7 +568,7 @@ pub fn dynamical_matrix_dfpt(
         &pbc,
         options.active_field(),
     )?;
-    let scf = crate::scf::run_pm7(molecule, params, options)?;
+    let scf = on_a_mesh.solve(molecule, params)?;
     let density = scf.bloch_density.as_ref().ok_or_else(|| {
         Pm7Error::InvalidInput("the perturbation solver needs a k-resolved density".into())
     })?;
@@ -558,15 +579,21 @@ pub fn dynamical_matrix_dfpt(
     // Cartesian q, built only from the periodic reciprocal directions.
     let b = cell.reciprocal_2pi();
     let mut q_cart = Vec3::zero();
-    for (k, frac) in q_frac.iter().enumerate().take(cell.dim()) {
+    for (k, frac) in q.iter().enumerate().take(cell.dim()) {
         q_cart += b[k] * *frac;
     }
-
-    warn_if_q_outruns_the_mesh(&pbc, q_frac);
 
     let nat = molecule.atoms.len();
     let ndof = 3 * nat;
     let translations: Vec<[i32; 3]> = core_bloch.translations().to_vec();
+    crate::memory::guard_response(
+        basis.nao,
+        ndof,
+        translations.len(),
+        &pbc,
+        scf.unrestricted,
+        options.max_memory_mb,
+    )?;
 
     // --- the bare perturbation and the skeleton term, from one pair pass ------------------
     let (bare, skeleton) = {
@@ -582,6 +609,7 @@ pub fn dynamical_matrix_dfpt(
             q_cart,
             &translations,
             dfpt.long_range,
+            options.active_field(),
         )?
     };
 
@@ -598,15 +626,7 @@ pub fn dynamical_matrix_dfpt(
     let per_orbital = if scf.unrestricted { 1.0 } else { 2.0 };
     let channels = {
         let _t = crate::profile::stage("dfpt: bands at k and k+q");
-        build_bands(
-            &kpoints,
-            &refs,
-            &electrons,
-            per_orbital,
-            &pbc,
-            q_frac,
-            q_cart,
-        )?
+        build_bands(&kpoints, &refs, &electrons, per_orbital, &pbc, q, q_cart)?
     };
     let bands = &channels[0];
 
@@ -659,17 +679,21 @@ pub fn dynamical_matrix_dfpt(
     let mut residual = 0.0_f64;
     let mut kept: Vec<Vec<CMatrix>> = Vec::new();
 
+    let sampling = Sampling::of(bands.iter().map(|band| &band.k), &translations);
     let mut start = 0usize;
     while start < ndof {
         let stop = (start + block).min(ndof);
-        let solved: Vec<(Vec<CMatrix>, usize, bool, f64)> = {
+        let solved: Vec<(Vec<Vec<CMatrix>>, usize, bool, f64)> = {
             use rayon::prelude::*;
             let _t = crate::profile::stage("dfpt: response solve (all DOFs)");
             (start..stop)
                 .into_par_iter()
                 .map(|j| {
                     solve_one(
-                        BareTerm::Local(&bare[j]),
+                        BareTerm::Local {
+                            bare: &bare,
+                            dof: j,
+                        },
                         &channels,
                         molecule,
                         params,
@@ -678,49 +702,52 @@ pub fn dynamical_matrix_dfpt(
                         &tables,
                         &translations,
                         dfpt,
+                        q == [0.0; 3],
                     )
-                    .map(|(per_spin, iters, ok, res)| (total_per_k(&per_spin), iters, ok, res))
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let mut responses: Vec<Vec<CMatrix>> = Vec::with_capacity(stop - start);
-        for (per_k, iters, ok, res) in solved {
+        let mut responses: Vec<Vec<Vec<CMatrix>>> = Vec::with_capacity(stop - start);
+        for (per_spin, iters, ok, res) in solved {
             iterations = iterations.max(iters);
             converged &= ok;
-            residual = residual.max(res);
-            responses.push(per_k);
+            residual = worst(residual, res);
+            responses.push(per_spin);
         }
 
         {
             let _t = crate::profile::stage("dfpt: assemble D(q)");
-            for (j, column) in bare.iter().enumerate() {
-                // `Δh^j(k)` depends on `(j, k)` and not on `j'`, so it is built once per column
-                // per block rather than inside the `j'` loop, where it was a Bloch sum over every
-                // translation `3N` times more often than there are distinct values.
-                let phased: Vec<CMatrix> = bands.iter().map(|band| column.at_k(&band.k)).collect();
-                for (offset, delta) in responses.iter().enumerate() {
-                    let jp = start + offset;
-                    let mut acc = (0.0, 0.0);
-                    for slot in 0..bands.len() {
-                        let h = &phased[slot];
-                        let p = &delta[slot];
-                        // Tr[h† p] = Σ_{μν} conj(h_{μν}) p_{μν}
-                        for mu in 0..h.n {
-                            for nu in 0..h.n {
-                                let (hr, hi) = h.get(mu, nu);
-                                let (pr, pi) = p.get(mu, nu);
-                                acc.0 += hr * pr + hi * pi;
-                                acc.1 += hr * pi - hi * pr;
+            // Each spin's response against the perturbation that spin feels, summed.
+            for (spin, columns) in bare.iter().enumerate() {
+                for (j, column) in columns.iter().enumerate() {
+                    // `Δh^j(k)` depends on `(j, k)` and not on `j'`, so it is built once per column
+                    // per block rather than inside the `j'` loop, where it was a Bloch sum over
+                    // every translation `3N` times more often than there are distinct values.
+                    let phased = column.at_points(&sampling);
+                    for (offset, delta) in responses.iter().enumerate() {
+                        let jp = start + offset;
+                        let mut acc = (0.0, 0.0);
+                        for slot in 0..bands.len() {
+                            let h = &phased[slot];
+                            let p = &delta[spin][slot];
+                            // Tr[h† p] = Σ_{μν} conj(h_{μν}) p_{μν}
+                            for mu in 0..h.n {
+                                for nu in 0..h.n {
+                                    let (hr, hi) = h.get(mu, nu);
+                                    let (pr, pi) = p.get(mu, nu);
+                                    acc.0 += hr * pr + hi * pi;
+                                    acc.1 += hr * pi - hi * pr;
+                                }
                             }
                         }
+                        let (re, im) = total.get(j, jp);
+                        total.set(j, jp, re + weight * acc.0, im + weight * acc.1);
                     }
-                    let (re, im) = total.get(j, jp);
-                    total.set(j, jp, re + weight * acc.0, im + weight * acc.1);
                 }
             }
         }
         if dfpt.keep_response {
-            kept.extend(responses);
+            kept.extend(responses.iter().map(|per_spin| total_per_k(per_spin)));
         }
         start = stop;
     }
@@ -738,28 +765,22 @@ pub fn dynamical_matrix_dfpt(
     // of them used to be laundered into a plausible-looking Hermitian matrix on the way out. The
     // averaging is still done — genuine rounding on a Bloch sum is real and belongs cleaned up —
     // but only after the deviation has been checked against the matrix's own scale.
+    //
+    // After the solver has said it converged, though: a response that stopped short is not
+    // Hermitian either, and then that is what the caller needs to hear.
+    check_converged("phonon", dfpt, converged, iterations, residual)?;
     let (violation, scale) = hermiticity(&total);
     // `1e-6` relative, not the `1e-8` this started at, because `1e-8` refuses correct answers.
     //
     // The residual asymmetry is set by how well the *eigenvectors* are determined, and inside a
     // near-degenerate manifold that is not very well at all: any unitary rotation of a degenerate
     // block is an equally valid eigenbasis, so the response is invariant under it algebraically
-    // and only to rounding numerically. Measured on two-atom rocksalt cells, identical geometry,
-    // changing only the elements:
-    //
-    // | cell   | smallest level splitting | asymmetry of D(q) |
-    // |--------|--------------------------|-------------------|
-    // | NaCl   | 1.4e-14 eV               | 3.5e-19           |
-    // | CsI    | 2.7e-14 eV               | 5.8e-18           |
-    // | MgO    | 9.5e-10 eV               | 3.5e-15 .. 7e-11  |
-    // | ZnS    | 4.7e-10 eV               | 8.3e-12 .. 7e-9   |
-    //
-    // A cubic CsPbI3 cell went past `1e-8` outright and was refused, with a response converged to
-    // 1e-10 and a value reproducible to three significant figures across four decades of SCF
-    // tolerance -- which is what a conditioning limit looks like, and is not what a defect looks
-    // like. The defects this check exists to catch (a phase error, a transposed index, a diverged
-    // response) put the asymmetry within a couple of orders of the matrix itself, so `1e-6` still
-    // catches them with five orders to spare while leaving correct near-degenerate systems alone.
+    // and only to rounding numerically. A cubic CsPbI3 cell went past `1e-8` outright and was refused,
+    // with a response converged to 1e-10 and a value reproducible to three significant figures across
+    // four decades of SCF tolerance -- which is what a conditioning limit looks like, and is not what
+    // a defect looks like. The defects this check exists to catch (a phase error, a transposed index,
+    // a diverged response) put the asymmetry within a couple of orders of the matrix itself, so
+    // `1e-6` still catches them with five orders to spare.
     //
     // `DfptResult::hermiticity` reports the measured value, so a run sitting close to the line is
     // visible rather than merely allowed.
@@ -804,16 +825,29 @@ pub fn dynamical_matrix_dfpt(
         )));
     }
     let n = total.n;
+    // `Φ(q = 0) = Σ_T Φ(T)` is a sum of real blocks with unit phases. Its imaginary part is therefore the
+    // same kind of error as the asymmetry above, held to the same bound, and then dropped: left in, it
+    // would give the zone-centre modes a phase each.
+    let real = q == [0.0; 3];
     let mut hermitian = CMatrix::zeros(n);
+    let mut imaginary = 0.0_f64;
     for i in 0..n {
         for j in 0..n {
             let (ar, ai) = total.get(i, j);
             let (br, bi) = total.get(j, i);
-            hermitian.set(i, j, 0.5 * (ar + br), 0.5 * (ai - bi));
+            let half = 0.5 * EV_TO_HARTREE;
+            imaginary = imaginary.max((0.5 * (ai - bi)).abs());
+            let im = if real { 0.0 } else { half * (ai - bi) };
+            hermitian.set(i, j, half * (ar + br), im);
         }
     }
-    check_converged("phonon", dfpt, converged, iterations, residual)?;
-
+    if real && imaginary > allowed {
+        return Err(Pm7Error::ResponseFailed(format!(
+            "the zone-centre force constants have an imaginary part of {imaginary:.3e} eV/Bohr² \
+             against a scale of {scale:.3e}. Every Bloch phase is 1 there, so this is a defect in \
+             the construction rather than rounding."
+        )));
+    }
     Ok(DfptResult {
         force_constants: hermitian,
         masses: molecule
@@ -848,6 +882,52 @@ struct BandPair {
     /// plausible number. A 1-D chain is exactly where bands cross between mesh points.
     occ_k: Vec<f64>,
     occ_kq: Vec<f64>,
+    filling: Filling,
+}
+
+/// How the bands of one spin channel were filled: what the response needs beyond the occupation
+/// numbers themselves.
+#[derive(Clone, Copy)]
+struct Filling {
+    fermi_ev: f64,
+    smearing: crate::pbc::Smearing,
+    /// Electrons a full orbital holds: 2 for a closed shell, 1 for one channel of an open one.
+    per_orbital: f64,
+}
+
+impl Filling {
+    /// `∂f/∂ε` of an orbital at `energy`, in electrons per eV. Never positive for Fermi–Dirac and
+    /// Gaussian smearing; zero without smearing.
+    fn slope(&self, energy: f64) -> f64 {
+        self.per_orbital * crate::scf_pbc::occupation_slope(energy, self.fermi_ev, self.smearing)
+    }
+
+    /// `[f(a) − f(b)] / (a − b)`, the weight of a pair of states in the response, with the limit
+    /// `f′` taken where the difference would be mostly rounding.
+    ///
+    /// The limit is not a corner case. Time reversal and the point group make `ε(k)` and `ε(k + q)`
+    /// equal at whole families of `k` for any `q` the mesh carries, and for a metal those pairs sit
+    /// on the Fermi surface, where `f′` is at its largest. Dropping them, as this did through
+    /// v0.2.4, returned a converged phonon that was wrong by a factor of two.
+    fn weight(&self, (ea, fa): (f64, f64), (eb, fb): (f64, f64)) -> f64 {
+        let de = ea - eb;
+        match self.smearing {
+            // Whole occupations, up to the rounding of the last level filled: a pair either has
+            // none to exchange or straddles the gap, which `refuse_gapless_without_smearing` has
+            // checked is open.
+            crate::pbc::Smearing::None => {
+                if (fa - fb).abs() < 1.0e-6 {
+                    0.0
+                } else {
+                    (fa - fb) / de
+                }
+            }
+            // The error of the midpoint slope is `(Δε/w)²/24` and that of the quotient is
+            // `ε_machine·w/Δε`; at this width both are far below anything the SCF resolves.
+            smeared if de.abs() < 1.0e-4 * smeared.width_ev() => self.slope(0.5 * (ea + eb)),
+            _ => (fa - fb) / de,
+        }
+    }
 }
 
 /// Refuse a gapless mesh that carries no smearing to regularize it.
@@ -855,111 +935,16 @@ struct BandPair {
 /// The response weights each band pair by `Δf/Δε`. Where a band crosses the Fermi level that is a
 /// `0/0`: two states arbitrarily close in energy with occupations arbitrarily close together. A
 /// **smeared** occupation makes it finite, because `Δf` then goes to zero with `Δε` at a rate the
-/// smearing function fixes. An unsmeared step does not: the answer comes out depending on which
-/// pairs happened to fall inside the `1e-8` denominator floor, which is a property of the floor
-/// rather than of the system.
+/// smearing function fixes. An unsmeared step does not: the answer depends on which of two
+/// degenerate states the aufbau fill happened to reach first.
 ///
-/// So the gate is on **gaplessness without smearing**, not on fractional occupations. Through
-/// v0.2.1 it was the latter: any fractional occupancy was refused outright, which turned every
-/// smeared metal away — including the ones where smearing is exactly what makes the response
-/// well defined. A partially occupied band is the *normal* state of a metal treated this way and
-/// is not by itself a reason to stop.
+/// So the gate is on **gaplessness without smearing**, not on fractional occupations: a partially
+/// occupied band is the normal state of a smeared metal, and [`Filling::weight`] handles it.
 ///
-/// What is still missing is the Fermi-level shift: a `q = 0` perturbation of a metal moves `E_F`,
-/// and the intraband term that goes with it (de Gironcoli, *Phys. Rev. B* **51**, 6773 (1995)) is
-/// not included. For `q ≠ 0` that term vanishes by symmetry — the perturbation has no uniform
-/// component to shift the chemical potential with — so the wavevectors a phonon dispersion is
-/// actually made of are complete. `docs/scope.md` says which is which.
-/// An occupation this far from 0 or 1 is a genuinely partial one.
-///
-/// **Chosen against the gap between the two populations, not against a derivation.** A smearing
-/// applied to a cell that *has* a gap leaves occupations within roughly `exp(−gap / 2w)` of an
-/// integer, and a cell whose bands actually cross the Fermi level puts a whole fraction of a state
-/// on either side of it. Measured on PM7 ZnS, whose gap is a strong function of the mesh, at three
-/// Fermi widths — the worst departure from an integer, with the entropy beside it:
-///
-/// | mesh | width | gap | entropy | worst departure |
-/// |---|---|---|---|---|
-/// | 3×3×3 | 0.10 | 0.000 eV | −7.1e-3 | **0.333** |
-/// | 4×4×4 | 0.05 | 0.000 eV | −1.5e-3 | **0.334** |
-/// | 5×5×5 | 0.10 | 0.000 eV | −1.5e-3 | **0.333** |
-/// | 4×4×4 | 0.10 | 2.575 eV | −2.6e-7 | 5.7e-6 |
-/// | 5×5×5 | 0.05 | 2.242 eV | −6.3e-12 | ~1e-11 |
-/// | 4×4×4 | 0.02 | 2.915 eV | −5.9e-18 | ~1e-17 |
-///
-/// The gapless cases sit at **a third of a state** and the gapped ones at `5.7e-6` and below —
-/// nearly five orders of magnitude of empty space, and this threshold is in the middle of it. The
-/// same split holds for SrTiO₃ (6.4 eV gap at a 0.10 eV width, entropy `−6e-15`).
-///
-/// The value also carries its own meaning: the omitted intraband term is weighted by the states at
-/// the Fermi level, so a departure below `1e-3` bounds the omission at about a tenth of a percent,
-/// which is far under any accuracy claimed for a PM7 phonon.
-const PARTIAL_OCCUPATION_TOLERANCE: f64 = 1.0e-3;
-
-/// Refuse a `q = 0` response on a cell whose bands genuinely cross the Fermi level.
-///
-/// The response itself does **not** assume integer occupations: it weights each band pair by
-/// `Δf/Δε`, which is exactly the metallic form, and [`refuse_gapless_without_smearing`] is the gate
-/// that keeps that quantity finite. What is missing is one specific term, and only at one specific
-/// wavevector.
-///
-/// A `q = 0` perturbation of a partially occupied cell **moves the Fermi level**. Keeping the
-/// electron count fixed then costs an intraband contribution — de Gironcoli, *Phys. Rev. B* **51**,
-/// 6773 (1995) — which is not implemented here. For `q ≠ 0` the perturbation has no uniform
-/// component to shift the chemical potential with and the term vanishes by symmetry, so a phonon
-/// dispersion away from the zone centre is complete. At `q = 0` on a real metal it is not, and the
-/// answer that comes back is wrong by an amount nothing in the result reports.
-///
-/// So this refuses rather than warning: an incomplete zone-centre response looks exactly like a
-/// complete one, and the zone centre is reached from more places than `dfpt` — [`born_and_dielectric`]
-/// is a `q = 0` field response by construction, and `analytic_hessian` on a k mesh delegates here.
-///
-/// **Smearing that leaves the occupations integral is fine, and that is the common case.** A width
-/// applied to a gapped cell — to escape a symmetry-broken solution, or because the SCF ladder chose
-/// one — changes the path and not the answer, and this lets it through. The test is on the
-/// occupations rather than on the entropy because Methfessel–Paxton entropies can pass through zero
-/// with the occupations still fractional; the entropy is reported alongside because it is the
-/// quantity the SCF's own smearing ladder gates on.
-fn refuse_partial_occupations_at_zone_centre(
-    occupations: &[Vec<f64>],
-    entropy_ev: f64,
-    fermi_ev: f64,
-    q_frac: [f64; 3],
-) -> Result<()> {
-    // Exactly the zone centre. The statement above — that the term vanishes for `q ≠ 0` — is about
-    // the perturbation having no uniform component, which is true of any non-zero `q`.
-    if q_frac.iter().any(|c| *c != 0.0) {
-        return Ok(());
-    }
-    let mut worst = 0.0_f64;
-    let mut count = 0usize;
-    for band in occupations {
-        for &f in band {
-            // These are per-orbital fractions, so an integral fill is 0 or 1.
-            let departure = f.min(1.0 - f);
-            if departure > PARTIAL_OCCUPATION_TOLERANCE {
-                count += 1;
-                worst = worst.max(departure);
-            }
-        }
-    }
-    if count == 0 {
-        return Ok(());
-    }
-    Err(Pm7Error::InvalidInput(format!(
-        "this cell is partially occupied at the Fermi level ({count} states are fractionally \
-         filled, the furthest {worst:.3e} from an integer; E_F = {fermi_ev:.6} eV, entropy \
-         {entropy_ev:.3e} eV), and the zone-centre response for such a cell is incomplete. A \
-         q = 0 perturbation moves the Fermi level, and the intraband term that goes with holding \
-         the electron count fixed (de Gironcoli, Phys. Rev. B 51, 6773 (1995)) is not implemented. \
-         It is refused rather than reported because the result would look exactly like a complete \
-         one. Three ways on: any q != 0 is complete, since the term vanishes there by symmetry; a \
-         finer k mesh often opens a gap that a coarse one missed (PM7 ZnS is gapless at 3x3x3 and \
-         has a 2.9 eV gap at 4x4x4); and a narrower smearing width restores integral occupations \
-         on a cell that does have a gap."
-    )))
-}
-
+/// Two things say "gapless". A level that the fill left partly occupied, and a highest occupied
+/// level within a micro-electronvolt of the lowest empty one. The tolerance is what makes the second
+/// test work at all: an aufbau fill is sorted by energy, so `HOMO ≤ LUMO` always, and levels that
+/// symmetry makes equal come out of two diagonalizations a few `1e-14` eV apart.
 fn refuse_gapless_without_smearing(
     occupations: &[Vec<f64>],
     energies: &[Vec<f64>],
@@ -969,30 +954,95 @@ fn refuse_gapless_without_smearing(
     if !matches!(smearing, crate::pbc::Smearing::None) {
         return Ok(());
     }
-    // Highest occupied and lowest empty across the whole mesh. A negative or zero difference is a
-    // metal; the bands overlap and no single gap exists.
-    let mut homo = f64::NEG_INFINITY;
-    let mut lumo = f64::INFINITY;
-    for (bands, occ) in energies.iter().zip(occupations) {
-        for (&e, &f) in bands.iter().zip(occ) {
-            if f > 0.5 {
-                homo = homo.max(e);
-            } else {
-                lumo = lumo.min(e);
+    let Some((homo, lumo)) = crate::scf_pbc::unsmeared_metal(occupations, energies) else {
+        return Ok(());
+    };
+    Err(Pm7Error::InvalidInput(format!(
+        "the mesh found no band gap (highest occupied {homo:.6} eV, lowest not fully occupied \
+         {lumo:.6} eV, E_F = {fermi_ev:.6} eV), and there is no smearing to regularize the \
+         response. Every pair straddling the Fermi level contributes `Δf/Δε`, which is a 0/0 \
+         for a step occupation, so the answer would be decided by which of two degenerate states \
+         was filled first rather than by the physics. Set `PbcOptions::smearing` (Python: \
+         `smearing={{\"kind\": \"fermi\", \"width_ev\": 0.1}}`, CLI: `--smearing fermi 0.0037`, in \
+         Hartree), which is what makes \
+         those terms finite."
+    )))
+}
+
+/// An occupation this far from 0 or 1 is a genuinely partial one.
+///
+/// **Chosen against the gap between the two populations, not against a derivation.** A smearing
+/// applied to a cell that *has* a gap leaves occupations within roughly `exp(−gap / 2w)` of an
+/// integer, and a cell whose bands actually cross the Fermi level puts a whole fraction of a state
+/// on either side of it. Measured on PM7 ZnS, whose gap is a strong function of the mesh, the
+/// gapless meshes sit at a third of a state and the gapped ones at `5.7e-6` and below, so this
+/// threshold is in the middle of five empty orders of magnitude.
+const PARTIAL_OCCUPATION_TOLERANCE: f64 = 1.0e-3;
+
+/// Refuse a homogeneous field on a metal.
+///
+/// This is physics and not something left out. A uniform static field along a direction electrons
+/// can flow in has no steady state in a metal: the charge moves until the field inside is gone, the
+/// dipole per cell is unbounded, and the dielectric constant is infinite. The polarization a Born
+/// effective charge differentiates is not defined either, because it is a Berry phase over
+/// **filled** bands. What a metal does have is its phonons, at every wavevector, and those need none
+/// of this.
+///
+/// Smearing that leaves the occupations whole — a width applied to a gapped cell to help it
+/// converge — is let through: it changed the path to the ground state and not the ground state. The
+/// test is on the occupations rather than on the entropy because a Methfessel–Paxton entropy can pass
+/// through zero with the occupations still fractional.
+///
+/// What is let through is returned with whole occupations. The tail that a smearing leaves on the levels
+/// next to a gap, 1e-8 of an electron, is nothing by itself, but the position operator has `1/Δε` in
+/// its matrix elements. Between two valence bands a millielectronvolt apart the tail came out as 16 % of
+/// the polarizability of LiF.
+fn gapped_or_refused(mut channels: Vec<Vec<BandPair>>) -> Result<Vec<Vec<BandPair>>> {
+    let mut worst = 0.0_f64;
+    let mut count = 0usize;
+    let mut fermi = 0.0;
+    for band in channels.iter().flatten() {
+        for &n in &band.occ_k {
+            let f = n / band.filling.per_orbital;
+            let departure = f.min(1.0 - f).abs();
+            if departure > PARTIAL_OCCUPATION_TOLERANCE {
+                count += 1;
+                worst = worst.max(departure);
+                fermi = band.filling.fermi_ev;
             }
         }
     }
-    if homo.is_finite() && lumo.is_finite() && lumo - homo <= 0.0 {
-        return Err(Pm7Error::InvalidInput(format!(
-            "the mesh found no band gap (highest occupied {homo:.6} eV, lowest empty \
-             {lumo:.6} eV, E_F = {fermi_ev:.6} eV), and there is no smearing to regularize the \
-             response. Every pair straddling the Fermi level contributes `Δf/Δε`, which is a 0/0 \
-             for a step occupation, so the answer would be decided by which pairs fell inside a \
-             numerical floor rather than by the physics. Set `PbcOptions::smearing` (Python: \
-             `smearing=(\"fermi\", width_ev)`), which is what makes those terms finite."
-        )));
+    if count == 0 {
+        for band in channels.iter_mut().flatten() {
+            let full = band.filling.per_orbital;
+            for n in band.occ_k.iter_mut().chain(&mut band.occ_kq) {
+                *n = if *n > 0.5 * full { full } else { 0.0 };
+            }
+            band.filling.smearing = crate::pbc::Smearing::None;
+        }
+        if channels
+            .iter()
+            .any(|bands| crate::scf_pbc::unevenly_filled(bands.iter().map(|b| &b.occ_k)))
+        {
+            return Err(Pm7Error::InvalidInput(
+                "this cell is a metal on this k mesh: some k points hold more electrons than others, \
+                 so bands cross the Fermi level. A uniform electric field has no static response in a \
+                 metal, and neither a dielectric constant nor a Born effective charge is defined. \
+                 Phonons are, with smearing (`dfpt`, `hessian`, `phonons`)."
+                    .into(),
+            ));
+        }
+        return Ok(channels);
     }
-    Ok(())
+    Err(Pm7Error::InvalidInput(format!(
+        "this cell is a metal on this k mesh, or the smearing is too wide for its gap: {count} states are partly filled at the Fermi level \
+         ({fermi:.6} eV), the furthest {worst:.3e} from a whole number. A uniform electric field has \
+         no static response in a metal — the charge flows until the field is screened, so the \
+         dielectric constant is infinite and the polarization behind a Born effective charge is not \
+         defined. Phonons are (`dfpt`, `hessian`, `phonons`, at any wavevector). If the material is \
+         an insulator, a finer k mesh often opens a gap that a coarse one missed, and a narrower \
+         smearing width restores whole occupations across one."
+    )))
 }
 
 /// The **SCF's own** k set, unfolded.
@@ -1021,6 +1071,11 @@ fn cmul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// Both come from the same derivatives, so they are built together: the first derivative of each
 /// pair term feeds the perturbation, the second feeds the skeleton.
 ///
+/// The perturbation is indexed `[spin][degree of freedom]`, with one spin for a closed shell. Its
+/// resonance, attraction and Coulomb parts are the same for both, but the exchange part is not:
+/// `∂F^σ/∂R` contracts the derivative integrals with `P^σ`, so an electron feels a nucleus move
+/// through its own spin's density.
+///
 /// The phase bookkeeping is the whole difficulty. Every contribution lands in a block
 /// `H(T_block)` whose *row* atom sits in cell 0, and carries the factor `e^{i q·S}` where `S` is
 /// the cell of the atom being displaced, measured from that row atom's cell. Summing the result
@@ -1040,7 +1095,8 @@ fn bare_and_skeleton(
     q: Vec3,
     translations: &[[i32; 3]],
     long_range: LongRange,
-) -> Result<(Vec<ComplexBlocks>, CMatrix)> {
+    field: Option<&crate::field::ExternalField>,
+) -> Result<(Vec<Vec<ComplexBlocks>>, CMatrix)> {
     use crate::dual::Scalar;
     use crate::dual2::Dual2;
 
@@ -1049,22 +1105,26 @@ fn bare_and_skeleton(
     let ndof = 3 * nat;
     let nao = basis.nao;
     let divisions = pbc.kmesh.divisions();
-    let has_any_d = molecule
-        .atoms
-        .iter()
-        .any(|a| params.element(a.z).map(|e| e.n_orb == 9).unwrap_or(false));
+    let has_any_d = params.uses_d_kernel(molecule);
 
-    let mut bare: Vec<ComplexBlocks> = Vec::with_capacity(ndof);
+    let same_spin = same_spin_densities(scf, density);
+    // How many spins each same-spin density stands for.
+    let spins_each = if same_spin.len() == 1 { 2.0 } else { 1.0 };
     let template = ComplexBlocks::new(translations.to_vec(), nao)?;
-    for _ in 0..ndof {
-        bare.push(ComplexBlocks::zeros_like(&template));
-    }
+    let mut bare: Vec<Vec<ComplexBlocks>> = same_spin
+        .iter()
+        .map(|_| {
+            (0..ndof)
+                .map(|_| ComplexBlocks::zeros_like(&template))
+                .collect()
+        })
+        .collect();
     let mut skeleton = CMatrix::zeros(ndof);
 
     let onsite = density
         .get([0, 0, 0])
         .expect("the density has a zero translation");
-    let list = PairList::cached(molecule, pbc.short_range_cutoff);
+    let list = crate::pbc::reach::interaction_pairs(molecule, params, pbc.short_range_cutoff)?;
 
     for pair in &list.pairs {
         let (u, v) = (pair.a, pair.b);
@@ -1084,9 +1144,16 @@ fn bare_and_skeleton(
         let pt = density
             .folded(t, divisions)
             .expect("the density covers the pair translations");
-        let pt_neg = density
-            .folded(neg_t, divisions)
-            .expect("the density covers the negated pair translations");
+        let own: Vec<(&Matrix, &Matrix)> = same_spin
+            .iter()
+            .map(|p| {
+                let folded = |t| {
+                    p.folded(t, divisions)
+                        .expect("the density covers the pair translations")
+                };
+                (folded(t), folded(neg_t))
+            })
+            .collect();
 
         // `e^{i q·T}` for this pair's translation, and its conjugate.
         let shift = cell.translation(t);
@@ -1099,7 +1166,7 @@ fn bare_and_skeleton(
         let (te1, s1) = if far {
             (
                 crate::integrals::point_charge_pair_dual(ea, eb, d),
-                [[crate::dual::Dual::constant(0.0); 9]; 9],
+                crate::pbc::reach::far_overlap_dual(ea, eb, d)?,
             )
         } else {
             crate::gradient::pair_dual(ea, eb, Vec3::zero(), d, has_any_d)?
@@ -1123,8 +1190,13 @@ fn bare_and_skeleton(
                 (b, 1.0, one, false),   // b in cell 0, for blocks whose row atom is b
                 (a, -1.0, conj, false), // a in cell −T, likewise
             ];
-            for (atom, sign, ph, row_is_a) in cases {
-                let target = &mut bare[3 * atom + axis];
+            let every = cases.iter().flat_map(|case| {
+                own.iter()
+                    .enumerate()
+                    .map(move |(spin, p)| (*case, spin, *p))
+            });
+            for ((atom, sign, ph, row_is_a), spin, (own, own_neg)) in every {
+                let target = &mut bare[spin][3 * atom + axis];
                 let scale = |x: f64| -> [f64; 2] { [ph[0] * sign * x, ph[1] * sign * x] };
 
                 if row_is_a {
@@ -1167,13 +1239,13 @@ fn bare_and_skeleton(
                             for nu in 0..na {
                                 for si in 0..nb {
                                     acc +=
-                                        pt[(oa + nu, ob + si)] * te1.two_e(mu, nu, la, si).d[axis];
+                                        own[(oa + nu, ob + si)] * te1.two_e(mu, nu, la, si).d[axis];
                                 }
                             }
                             if subtract {
-                                acc -= pt[(oa + mu, ob + la)] * dv[axis];
+                                acc -= own[(oa + mu, ob + la)] * dv[axis];
                             }
-                            target.add(t, oa + mu, ob + la, scale(-0.5 * acc));
+                            target.add(t, oa + mu, ob + la, scale(-acc));
                         }
                     }
                 } else {
@@ -1212,14 +1284,14 @@ fn bare_and_skeleton(
                             let mut acc = 0.0;
                             for nu in 0..na {
                                 for si in 0..nb {
-                                    acc += pt_neg[(ob + si, oa + nu)]
+                                    acc += own_neg[(ob + si, oa + nu)]
                                         * te1.two_e(mu, nu, la, si).d[axis];
                                 }
                             }
                             if subtract {
-                                acc -= pt_neg[(ob + la, oa + mu)] * dv[axis];
+                                acc -= own_neg[(ob + la, oa + mu)] * dv[axis];
                             }
-                            target.add(neg_t, ob + la, oa + mu, scale(-0.5 * acc));
+                            target.add(neg_t, ob + la, oa + mu, scale(-acc));
                         }
                     }
                 }
@@ -1231,7 +1303,7 @@ fn bare_and_skeleton(
         let (te2, s2) = if far {
             (
                 crate::integrals::point_charge_pair_dual2(ea, eb, d),
-                [[Dual2::constant(0.0); 9]; 9],
+                crate::pbc::reach::far_overlap_dual2(ea, eb, d)?,
             )
         } else {
             let (te, s, _) = crate::hessian::pair_dual2_at(ea, eb, d, has_any_d)?;
@@ -1260,7 +1332,11 @@ fn bare_and_skeleton(
                 for la in 0..nb {
                     for si in 0..nb {
                         let coul = onsite[(oa + mu, oa + nu)] * onsite[(ob + la, ob + si)];
-                        let exch = -0.5 * pt[(oa + mu, ob + la)] * pt[(oa + nu, ob + si)];
+                        let exch: f64 = own
+                            .iter()
+                            .map(|(p, _)| p[(oa + mu, ob + la)] * p[(oa + nu, ob + si)])
+                            .sum::<f64>()
+                            * -spins_each;
                         epair = epair + te2.two_e(mu, nu, la, si) * (coul + exch);
                     }
                 }
@@ -1271,25 +1347,29 @@ fn bare_and_skeleton(
             let exch_mono: f64 = (0..na)
                 .flat_map(|mu| (0..nb).map(move |la| (mu, la)))
                 .map(|(mu, la)| {
-                    let x = pt[(oa + mu, ob + la)];
-                    -0.5 * x * x
+                    let square = |p: &Matrix| p[(oa + mu, ob + la)] * p[(oa + mu, ob + la)];
+                    -spins_each * own.iter().map(|(p, _)| square(p)).sum::<f64>()
                 })
                 .sum();
             let c = -(pop_a * pop_b + exch_mono) + eb.core_charge * pop_a + ea.core_charge * pop_b;
             epair = epair + r.recip() * (c * crate::constants::PM7_EV);
         }
-        epair = epair
-            + crate::repulsion::pair_core_energy_scalar::<Dual2>(
-                ea,
-                eb,
-                molecule.atoms[a].z,
-                molecule.atoms[b].z,
-                r,
-                params,
-            );
-        if subtract {
-            let zz = ea.core_charge * eb.core_charge * crate::constants::PM7_EV;
-            epair = epair - r.recip() * zz;
+        // A pair past `short_range_cutoff` is here for its overlap; the energy sums no core-core
+        // repulsion over it.
+        if pair.r <= pbc.short_range_cutoff {
+            epair = epair
+                + crate::repulsion::pair_core_energy_scalar::<Dual2>(
+                    ea,
+                    eb,
+                    molecule.atoms[a].z,
+                    molecule.atoms[b].z,
+                    r,
+                    params,
+                );
+            if subtract {
+                let zz = ea.core_charge * eb.core_charge * crate::constants::PM7_EV;
+                epair = epair - r.recip() * zz;
+            }
         }
         scatter_skeleton(&mut skeleton, a, b, &epair.h, pair.weight, phase);
     }
@@ -1303,10 +1383,42 @@ fn bare_and_skeleton(
         q,
         &mut bare,
         &mut skeleton,
-        density,
+        &same_spin,
         long_range,
     )?;
+
+    // --- an external field --------------------------------------------------------------------
+    //
+    // `h` carries `−f·R_A` on every orbital of atom A, so moving A moves its own diagonal. A field
+    // is only admissible across the periodic directions, where every image sits at the same height:
+    // the term is the home cell's own and has no phase. It is linear in `R`, so there is no
+    // skeleton.
+    if let Some(f) = field {
+        let f = f.internal();
+        for channel in &mut bare {
+            for (ia, _) in molecule.atoms.iter().enumerate() {
+                for axis in 0..3 {
+                    for mu in 0..basis.atom_norb[ia] {
+                        let at = basis.atom_offset[ia] + mu;
+                        channel[3 * ia + axis].add([0, 0, 0], at, at, [-f.get(axis), 0.0]);
+                    }
+                }
+            }
+        }
+    }
     Ok((bare, skeleton))
+}
+
+/// The densities the exchange of each spin channel contracts with: `[P/2]` for a closed shell, where
+/// it stands for both spins, `[P^α, P^β]` for an unrestricted cell.
+fn same_spin_densities(scf: &Pm7Result, density: &BlochBlocks) -> Vec<BlochBlocks> {
+    match scf.bloch_spin_density.as_ref() {
+        Some(spin) if scf.unrestricted => vec![
+            crate::scf_pbc::scale_blocks(&crate::scf_pbc::add_blocks(density, spin), 0.5),
+            crate::scf_pbc::scale_blocks(&crate::scf_pbc::sub_blocks(density, spin), 0.5),
+        ],
+        _ => vec![crate::scf_pbc::scale_blocks(density, 0.5)],
+    }
 }
 
 /// Scatter one pair's 3×3 second-derivative block into `D(q)` with the phases a wavevector
@@ -1354,9 +1466,9 @@ fn add_long_range(
     scf: &Pm7Result,
     pbc: &PbcOptions,
     q: Vec3,
-    bare: &mut [ComplexBlocks],
+    bare: &mut [Vec<ComplexBlocks>],
     skeleton: &mut CMatrix,
-    density: &BlochBlocks,
+    same_spin: &[BlochBlocks],
     long_range: LongRange,
 ) -> Result<()> {
     // All three sites the term touches are switched together; see [`LongRange`].
@@ -1400,9 +1512,11 @@ fn add_long_range(
                 let from_a = plain[slot].gradient[axis][0];
                 let value_b = [-charges[ib] * from_b[0], -charges[ib] * from_b[1]];
                 let value_a = [charges[ib] * from_a, 0.0];
-                for mu in 0..na {
-                    bare[3 * ib + axis].add([0, 0, 0], oa + mu, oa + mu, value_b);
-                    bare[3 * ia + axis].add([0, 0, 0], oa + mu, oa + mu, value_a);
+                for channel in bare.iter_mut() {
+                    for mu in 0..na {
+                        channel[3 * ib + axis].add([0, 0, 0], oa + mu, oa + mu, value_b);
+                        channel[3 * ia + axis].add([0, 0, 0], oa + mu, oa + mu, value_a);
+                    }
                 }
             }
             // Skeleton: ½ Σ_AB q_A q_B ∂²Φ_q/∂d∂d, scattered as a pair term.
@@ -1436,48 +1550,56 @@ fn add_long_range(
     );
     for t in &classes {
         let shift = cell.translation(*t);
-        let angle = q.dot(shift);
-        let class_phase = [angle.cos(), angle.sin()];
         let shifted: Vec<Vec3> = (0..nat)
             .flat_map(|a| (0..nat).map(move |b| (a, b)))
             .map(|(a, b)| positions[b] + shift - positions[a])
             .collect();
-        let ph = crate::pbc::ewald::ewald_phased(&super_cell, &shifted, q, &super_ep);
-        let pl = crate::pbc::ewald::ewald_phased(&super_cell, &shifted, Vec3::zero(), &super_ep);
-        let pt = density
-            .folded(*t, divisions)
-            .expect("the density covers the residue classes");
+        let kernel =
+            crate::pbc::ewald::ewald_phased(&super_cell, &shifted, Vec3::zero(), &super_ep);
+        let phases: Vec<[f64; 2]> = shifted
+            .iter()
+            .map(|d| nearest_image_phase(&super_cell, *d, shift, q))
+            .collect();
+        let own: Vec<&Matrix> = same_spin
+            .iter()
+            .map(|p| {
+                p.folded(*t, divisions)
+                    .expect("the density covers the residue classes")
+            })
+            .collect();
+        let spins_each = if own.len() == 1 { 2.0 } else { 1.0 };
 
         for ia in 0..nat {
             let (oa, na) = (basis.atom_offset[ia], basis.atom_norb[ia]);
             for ib in 0..nat {
                 let (ob, nb) = (basis.atom_offset[ib], basis.atom_norb[ib]);
                 let slot = ia * nat + ib;
-                // The same-spin density is half the total for a closed shell, and the two spins
-                // put the factor back, so the exchange coefficient carries a plain ½.
                 for axis in 0..3 {
-                    let db = cmul(class_phase, ph[slot].gradient[axis]);
-                    let da = -pl[slot].gradient[axis][0];
-                    for mu in 0..na {
-                        for la in 0..nb {
-                            let p = 0.5 * pt[(oa + mu, ob + la)];
-                            bare[3 * ib + axis].add(*t, oa + mu, ob + la, [-p * db[0], -p * db[1]]);
-                            bare[3 * ia + axis].add(*t, oa + mu, ob + la, [-p * da, 0.0]);
+                    let db = cmul(phases[slot], kernel[slot].gradient[axis]);
+                    let da = -kernel[slot].gradient[axis][0];
+                    for (channel, own) in bare.iter_mut().zip(&own) {
+                        for mu in 0..na {
+                            for la in 0..nb {
+                                let (i, j) = (oa + mu, ob + la);
+                                let p = own[(i, j)];
+                                channel[3 * ib + axis].add(*t, i, j, [-p * db[0], -p * db[1]]);
+                                channel[3 * ia + axis].add(*t, i, j, [-p * da, 0.0]);
+                            }
                         }
                     }
                 }
-                // Skeleton: `−¼ Σ_{μλ} P(t)² ∂²Φ/∂d∂d`, from `E_x = −¼ Σ P² Φ`.
+                // Skeleton: `−½ Σ_σ Σ_{μλ} P^σ(t)² ∂²Φ/∂d∂d`, from `E_x = −½ Σ_σ Σ (P^σ)² Φ`.
                 let coefficient: f64 = (0..na)
                     .flat_map(|mu| (0..nb).map(move |la| (mu, la)))
                     .map(|(mu, la)| {
-                        let x = pt[(oa + mu, ob + la)];
-                        -0.25 * x * x
+                        let square = |p: &&Matrix| p[(oa + mu, ob + la)] * p[(oa + mu, ob + la)];
+                        -0.5 * spins_each * own.iter().map(square).sum::<f64>()
                     })
                     .sum();
                 for i in 0..3 {
                     for j in 0..3 {
-                        let h = cmul(class_phase, ph[slot].hessian[i][j]);
-                        let h0 = pl[slot].hessian[i][j][0];
+                        let h = cmul(phases[slot], kernel[slot].hessian[i][j]);
+                        let h0 = kernel[slot].hessian[i][j][0];
                         let bump = |m: &mut CMatrix, r: usize, cc: usize, v: [f64; 2]| {
                             let (re, im) = m.get(r, cc);
                             m.set(r, cc, re + v[0], im + v[1]);
@@ -1502,6 +1624,33 @@ fn add_long_range(
         }
     }
     Ok(())
+}
+
+/// `e^{iq·T}` of the translation `T` that a residue class stands for between two atoms: the one, `translation`
+/// or an image of it in the supercell, that brings them nearest, and the mean over all that do so equally.
+///
+/// The exchange of a mesh is that of a ring of cells, in which a density matrix element belongs to a class
+/// and not to one translation. At the points of the mesh every member of the class has the same phase. Between
+/// them the nearest pair is the one meant, as in the interpolation of force constants from a supercell.
+/// The lattice sum over the class with the phase of each member is not an answer there. The ground state leaves the divergent
+/// term of its sum out, that one would keep it, and the two part as the inverse square of the distance to
+/// the point of the mesh.
+fn nearest_image_phase(
+    super_cell: &crate::cell::Cell,
+    displacement: Vec3,
+    translation: Vec3,
+    q: Vec3,
+) -> [f64; 2] {
+    let images = super_cell.nearest_images(displacement);
+    let mut sum = [0.0; 2];
+    for image in &images {
+        let (sin, cos) = q
+            .dot(translation + super_cell.translation(*image))
+            .sin_cos();
+        sum = [sum[0] + cos, sum[1] + sin];
+    }
+    let count = images.len() as f64;
+    [sum[0] / count, sum[1] / count]
 }
 
 /// The phased long-range Coulomb kernel `Φ_q(R_b − R_a)`, for every ordered atom pair.
@@ -1870,10 +2019,9 @@ fn fock_response_q(
 ///
 /// `focks` and `electrons` are per spin and must agree in length. `per_orbital` is the occupancy of
 /// a filled orbital — `2` when one Fock describes both spins, `1` when each channel is its own.
-/// Each channel is filled from **its own** chemical potential, which is right for both: with
-/// integer occupations the response moves no electrons across `E_F`, so the shared ground-state
-/// `E_F` never enters the response, and a UHF system whose two channels have different Fermi
-/// levels is perfectly ordinary.
+/// Each channel is filled from **its own** chemical potential, as the SCF fills it: the multiplicity
+/// fixes the number of electrons of each spin, so the two are separate reservoirs with separate Fermi
+/// levels.
 #[allow(clippy::too_many_arguments)]
 fn build_bands(
     kpoints: &[KPoint],
@@ -1931,12 +2079,6 @@ fn build_bands(
             filled.fermi_ev,
             pbc.smearing,
         )?;
-        refuse_partial_occupations_at_zone_centre(
-            &filled.occupations,
-            filled.entropy_ev,
-            filled.fermi_ev,
-            q_frac,
-        )?;
 
         let n_k = raw.len();
         let mut bands = Vec::with_capacity(n_k);
@@ -1959,6 +2101,11 @@ fn build_bands(
                 c_kq,
                 occ_k,
                 occ_kq,
+                filling: Filling {
+                    fermi_ev: filled.fermi_ev,
+                    smearing: pbc.smearing,
+                    per_orbital,
+                },
             });
         }
         channels.push(bands);
@@ -1979,24 +2126,10 @@ pub(crate) fn converged_spin_focks(
     scf: &Pm7Result,
     density: &crate::scf_pbc::BlochBlocks,
 ) -> Result<Vec<crate::scf_pbc::BlochBlocks>> {
-    match scf.bloch_spin_density.as_ref() {
-        Some(spin) if scf.unrestricted => {
-            let alpha =
-                crate::scf_pbc::scale_blocks(&crate::scf_pbc::add_blocks(density, spin), 0.5);
-            let beta =
-                crate::scf_pbc::scale_blocks(&crate::scf_pbc::sub_blocks(density, spin), 0.5);
-            Ok(vec![
-                crate::fock::build_fock_spin_bloch(molecule, basis, params, core, density, &alpha)?,
-                crate::fock::build_fock_spin_bloch(molecule, basis, params, core, density, &beta)?,
-            ])
-        }
-        _ => {
-            let half = crate::scf_pbc::scale_blocks(density, 0.5);
-            Ok(vec![crate::fock::build_fock_spin_bloch(
-                molecule, basis, params, core, density, &half,
-            )?])
-        }
-    }
+    same_spin_densities(scf, density)
+        .iter()
+        .map(|own| crate::fock::build_fock_spin_bloch(molecule, basis, params, core, density, own))
+        .collect()
 }
 
 /// The `(alpha, beta)` electron counts, or `(total,)` for a closed shell.
@@ -2023,161 +2156,214 @@ fn spin_electron_counts(
     Ok(vec![beta + excess, beta])
 }
 
-/// Pulay acceleration for the response fixed point.
+/// Anderson acceleration for the response fixed point.
 ///
-/// The Sternheimer equation is **linear**, so plain iteration converges geometrically at whatever
-/// the coupling's spectral radius happens to be — 0.86 at the zone centre of a CH₂ chain and 0.96
-/// at its zone boundary, which is 500 iterations for ten digits. DIIS on a linear system converges
-/// in about as many steps as the subspace is deep, so it turns that into a dozen.
-struct ResponseDiis {
-    inputs: Vec<ComplexBlocks>,
-    images: Vec<ComplexBlocks>,
-    errors: Vec<ComplexBlocks>,
+/// The response equation is **linear**, so plain iteration converges geometrically at whatever the
+/// coupling's spectral radius happens to be — 0.86 at the zone centre of a CH₂ chain, 0.96 at its
+/// zone boundary, and above one for some metals. On a linear problem Anderson's method spans the same
+/// space as GMRES, so it converges in about as many steps as there are distinct modes to resolve,
+/// whatever the radius.
+///
+/// Two details matter and are easy to get wrong. The two spin channels are **one** vector with one
+/// set of coefficients: they are coupled through the Coulomb kernel, and extrapolating each on its
+/// own makes neither consistent with the other, which stalled open-shell cells above the tolerance.
+/// And the least-squares problem is posed in the *differences* of successive residuals, each scaled
+/// to unit length: the residuals themselves fall by ten orders over a run, and a Gram matrix of
+/// them is singular to machine precision long before the end.
+struct ResponseMixer {
+    /// `(x_{i+1} − x_i, e_{i+1} − e_i, ‖e_{i+1} − e_i‖)`, oldest first.
+    steps: Vec<(Vec<ComplexBlocks>, Vec<ComplexBlocks>, f64)>,
+    /// `⟨de_i, de_j⟩ / (‖de_i‖ ‖de_j‖)`, in the order of `steps`.
+    gram: Vec<Vec<f64>>,
+    last: Option<(Vec<ComplexBlocks>, Vec<ComplexBlocks>)>,
     depth: usize,
 }
 
-impl ResponseDiis {
+impl ResponseMixer {
     fn new(depth: usize) -> Self {
         Self {
-            inputs: Vec::new(),
-            images: Vec::new(),
-            errors: Vec::new(),
+            steps: Vec::new(),
+            gram: Vec::new(),
+            last: None,
             depth,
         }
     }
 
-    fn dot(a: &ComplexBlocks, b: &ComplexBlocks) -> f64 {
-        a.re.frobenius_dot(&b.re) + a.im.frobenius_dot(&b.im)
+    fn dot(a: &[ComplexBlocks], b: &[ComplexBlocks]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| a.re.frobenius_dot(&b.re) + a.im.frobenius_dot(&b.im))
+            .sum()
     }
 
-    /// Given the trial `x` and its image `f(x)`, propose the next trial.
-    fn next(&mut self, x: &ComplexBlocks, fx: &ComplexBlocks, fallback: f64) -> ComplexBlocks {
-        let error = ComplexBlocks {
-            re: crate::scf_pbc::sub_blocks(&fx.re, &x.re),
-            im: crate::scf_pbc::sub_blocks(&fx.im, &x.im),
-        };
-        self.inputs.push(x.clone());
-        self.images.push(fx.clone());
-        self.errors.push(error);
-        if self.images.len() > self.depth {
-            self.inputs.remove(0);
-            self.images.remove(0);
-            self.errors.remove(0);
-        }
-        match self.coefficients() {
-            Some(c) => {
-                let mut out = ComplexBlocks::zeros_like(fx);
-                for (weight, image) in c.iter().zip(&self.images) {
-                    out.re = crate::scf_pbc::add_blocks(
-                        &out.re,
-                        &crate::scf_pbc::scale_blocks(&image.re, *weight),
-                    );
-                    out.im = crate::scf_pbc::add_blocks(
-                        &out.im,
-                        &crate::scf_pbc::scale_blocks(&image.im, *weight),
-                    );
+    fn difference(a: &[ComplexBlocks], b: &[ComplexBlocks]) -> Vec<ComplexBlocks> {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| ComplexBlocks {
+                re: crate::scf_pbc::sub_blocks(&a.re, &b.re),
+                im: crate::scf_pbc::sub_blocks(&a.im, &b.im),
+            })
+            .collect()
+    }
+
+    /// Given the trial `x` and its image `f(x)`, propose the next trial. `beta` is how much of what
+    /// is left of the residual, after the extrapolation, is stepped along.
+    fn next(&mut self, x: &[ComplexBlocks], fx: &[ComplexBlocks], beta: f64) -> Vec<ComplexBlocks> {
+        let error = Self::difference(fx, x);
+        if let Some((x0, e0)) = self.last.take() {
+            let dx = Self::difference(x, &x0);
+            let de = Self::difference(&error, &e0);
+            let norm = Self::dot(&de, &de).sqrt();
+            if norm.is_finite() && norm > 0.0 {
+                let mut row: Vec<f64> = self
+                    .steps
+                    .iter()
+                    .map(|(_, other, n)| Self::dot(&de, other) / (norm * n))
+                    .collect();
+                for (old, v) in self.gram.iter_mut().zip(&row) {
+                    old.push(*v);
                 }
-                out
-            }
-            // Fall back to plain mixing, which can never do worse than not accelerating.
-            None => fx.mixed(x, fallback),
-        }
-    }
-
-    /// Solve `min ‖Σ cᵢ eᵢ‖` subject to `Σ cᵢ = 1`, dropping the oldest vectors while the weights
-    /// look unreliable.
-    fn coefficients(&self) -> Option<Vec<f64>> {
-        let n = self.errors.len();
-        if n < 2 {
-            return None;
-        }
-        let mut gram = vec![0.0; n * n];
-        for i in 0..n {
-            for j in i..n {
-                let v = Self::dot(&self.errors[i], &self.errors[j]);
-                gram[i * n + j] = v;
-                gram[j * n + i] = v;
+                row.push(1.0);
+                self.gram.push(row);
+                self.steps.push((dx, de, norm));
+                if self.steps.len() > self.depth {
+                    self.steps.remove(0);
+                    self.gram.remove(0);
+                    for row in &mut self.gram {
+                        row.remove(0);
+                    }
+                }
             }
         }
-        for skip in 0..(n - 1) {
-            let m = n - skip;
-            let scale = (0..m)
-                .map(|i| gram[(skip + i) * n + (skip + i)].abs())
-                .fold(0.0_f64, f64::max);
-            if !scale.is_finite() || scale <= 0.0 {
+        let rhs: Vec<f64> = self
+            .steps
+            .iter()
+            .map(|(_, de, n)| Self::dot(de, &error) / n)
+            .collect();
+        let gamma = least_squares(&self.gram, &rhs);
+        let mut out: Vec<ComplexBlocks> = x.to_vec();
+        for (o, e) in out.iter_mut().zip(&error) {
+            o.add_scaled(e, beta);
+        }
+        for ((dx, de, n), g) in self.steps.iter().zip(&gamma) {
+            if *g == 0.0 {
                 continue;
             }
-            let dim = m + 1;
-            let mut a = vec![0.0; dim * dim];
-            for i in 0..m {
-                for j in 0..m {
-                    a[i * dim + j] = gram[(skip + i) * n + (skip + j)] / scale;
-                }
-                a[i * dim + m] = -1.0;
-                a[m * dim + i] = -1.0;
-            }
-            let mut rhs = vec![0.0; dim];
-            rhs[m] = -1.0;
-            if let Some(solution) = solve_small(&mut a, &mut rhs, dim) {
-                let weight: f64 = solution[..m].iter().map(|v| v.abs()).sum();
-                if solution.iter().all(|v| v.is_finite()) && weight <= 25.0 {
-                    let mut c = vec![0.0; n];
-                    c[skip..].copy_from_slice(&solution[..m]);
-                    return Some(c);
-                }
+            let g = g / n;
+            for ((o, dx), de) in out.iter_mut().zip(dx).zip(de) {
+                o.add_scaled(dx, -g);
+                o.add_scaled(de, -g * beta);
             }
         }
-        None
+        self.last = Some((x.to_vec(), error));
+        out
     }
 }
 
-fn solve_small(a: &mut [f64], rhs: &mut [f64], n: usize) -> Option<Vec<f64>> {
-    for col in 0..n {
-        let mut pivot = col;
-        let mut best = a[col * n + col].abs();
-        for row in (col + 1)..n {
-            let v = a[row * n + col].abs();
-            if v > best {
-                best = v;
-                pivot = row;
-            }
-        }
-        if best < 1.0e-12 {
-            return None;
-        }
-        if pivot != col {
-            for j in 0..n {
-                a.swap(col * n + j, pivot * n + j);
-            }
-            rhs.swap(col, pivot);
-        }
-        for row in (col + 1)..n {
-            let factor = a[row * n + col] / a[col * n + col];
-            if factor == 0.0 {
-                continue;
-            }
-            for j in col..n {
-                a[row * n + j] -= factor * a[col * n + j];
-            }
-            rhs[row] -= factor * rhs[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for col in (0..n).rev() {
-        let mut sum = rhs[col];
-        for j in (col + 1)..n {
-            sum -= a[col * n + j] * x[j];
-        }
-        x[col] = sum / a[col * n + col];
-    }
-    Some(x)
-}
-
-/// Solve the self-consistent response for one degree of freedom.
+/// Solve `G γ = b` for a Gram matrix `G` of unit vectors, leaving out — with a zero coefficient —
+/// every vector that is a combination of **newer** ones to working precision.
 ///
-/// Returns the real-space response density, the iteration count, whether it converged, and the
-/// final residual.
-#[allow(clippy::too_many_arguments)]
+/// Newest first, because the newest directions are the ones that describe where the iteration is
+/// now. A Cholesky factor built one vector at a time says how much of each is new.
+fn least_squares(gram: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    let mut kept: Vec<usize> = Vec::with_capacity(n);
+    let mut factor: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut y: Vec<f64> = Vec::with_capacity(n);
+    for i in (0..n).rev() {
+        let mut row = Vec::with_capacity(kept.len() + 1);
+        for (k, &j) in kept.iter().enumerate() {
+            let other: &Vec<f64> = &factor[k];
+            let mut v = gram[i][j];
+            for (a, c) in row.iter().zip(other) {
+                v -= a * c;
+            }
+            row.push(v / other[k]);
+        }
+        let left = gram[i][i] - row.iter().map(|v| v * v).sum::<f64>();
+        if left.is_nan() || left < 1.0e-12 {
+            continue;
+        }
+        let pivot = left.sqrt();
+        let known: f64 = row.iter().zip(&y).map(|(a, c)| a * c).sum();
+        y.push((b[i] - known) / pivot);
+        row.push(pivot);
+        factor.push(row);
+        kept.push(i);
+    }
+    let m = kept.len();
+    let mut z = vec![0.0; m];
+    for k in (0..m).rev() {
+        let mut v = y[k];
+        for l in (k + 1)..m {
+            v -= factor[l][k] * z[l];
+        }
+        z[k] = v / factor[k][k];
+    }
+    let mut out = vec![0.0; n];
+    for (k, &i) in kept.iter().enumerate() {
+        out[i] = z[k];
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return vec![0.0; n];
+    }
+    out
+}
+
+/// How far, in eV, two runs of one solution may end apart.
+const SAME_SOLUTION_EV: f64 = 1.0e-4;
+
+/// The caller's calculation on a k mesh, which is what a response is built on.
+///
+/// A Γ-point run becomes the one-point mesh: the same sampling, and the response belongs to the solution
+/// that the energy and the forces are those of, so its density is where the k-resolved SCF begins.
+struct OnAMesh {
+    options: Pm7Options,
+    pbc: crate::pbc::PbcOptions,
+    /// The energy of the Γ-point run, in eV.
+    at_gamma: Option<f64>,
+}
+
+impl OnAMesh {
+    fn of(
+        molecule: &Molecule,
+        params: &Pm7Parameters,
+        options: &Pm7Options,
+        mut pbc: crate::pbc::PbcOptions,
+    ) -> Result<Self> {
+        let mut options = options.clone();
+        let mut at_gamma = None;
+        if matches!(pbc.kmesh, crate::pbc::KMesh::Gamma) {
+            let scf = crate::scf::run_pm7(molecule, params, &options)?;
+            at_gamma = Some(scf.total_ev);
+            options.initial_density = Some(scf.density);
+            options.initial_spin_density = scf.spin_density.filter(|_| scf.unrestricted);
+            pbc.kmesh = crate::pbc::KMesh::grid(1, 1, 1);
+        }
+        options.pbc = Some(pbc.clone());
+        Ok(Self {
+            options,
+            pbc,
+            at_gamma,
+        })
+    }
+
+    fn solve(&self, molecule: &Molecule, params: &Pm7Parameters) -> Result<crate::scf::Pm7Result> {
+        let scf = crate::scf::run_pm7(molecule, params, &self.options)?;
+        match self.at_gamma {
+            Some(energy) if (energy - scf.total_ev).abs() > SAME_SOLUTION_EV => {
+                Err(Pm7Error::ResponseFailed(format!(
+                    "the SCF of this cell has several solutions at the Γ point, and the k-resolved SCF \
+                     that the response is built on left the one of the energy ({energy:.6} eV) for \
+                     another ({:.6} eV). With the mesh (1, 1, 1) both use the same SCF",
+                    scf.total_ev
+                )))
+            }
+            _ => Ok(scf),
+        }
+    }
+}
+
 /// Born effective charges and the electronic dielectric tensor at `q = 0`.
 ///
 /// Runs `3N + 3` self-consistent responses: one per nuclear displacement, and one per Cartesian
@@ -2193,6 +2379,17 @@ pub fn born_and_dielectric(
     options: &Pm7Options,
     dfpt: &DfptOptions,
 ) -> Result<DfptFieldResult> {
+    field_response(molecule, params, options, dfpt, true)
+}
+
+/// [`born_and_dielectric`], or without `with_born` the three field responses alone, and no `born`.
+fn field_response(
+    molecule: &Molecule,
+    params: &Pm7Parameters,
+    options: &Pm7Options,
+    dfpt: &DfptOptions,
+    with_born: bool,
+) -> Result<DfptFieldResult> {
     let cell = molecule.cell.ok_or_else(|| {
         Pm7Error::InvalidInput(
             "Born charges and a dielectric tensor need a periodic system; this molecule has no \
@@ -2206,14 +2403,8 @@ pub fn born_and_dielectric(
             "the field response needs the Ewald periodic mode".into(),
         ));
     }
-    let mut pbc = pbc;
-    if matches!(pbc.kmesh, crate::pbc::KMesh::Gamma) {
-        pbc.kmesh = crate::pbc::KMesh::grid(1, 1, 1);
-    }
-    let pbc = pbc;
-    let mut options = options.clone();
-    options.pbc = Some(pbc.clone());
-    let options = &options;
+    let on_a_mesh = OnAMesh::of(molecule, params, options, pbc)?;
+    let (options, pbc) = (&on_a_mesh.options, on_a_mesh.pbc.clone());
 
     let basis = Basis::build(molecule, params)?;
     let core = crate::hamiltonian::build_core_periodic_field(
@@ -2224,7 +2415,7 @@ pub fn born_and_dielectric(
         &pbc,
         options.active_field(),
     )?;
-    let scf = crate::scf::run_pm7(molecule, params, options)?;
+    let scf = on_a_mesh.solve(molecule, params)?;
     // An unrestricted cell is supported here on the same terms as the phonons, but it takes more
     // than passing two densities: the field reaches the response through the commutator `[H, r]`,
     // and `H_alpha != H_beta`, so each channel needs its **own** commutator — and the `<r>·dP`
@@ -2240,23 +2431,37 @@ pub fn born_and_dielectric(
     })?;
 
     let nat = molecule.atoms.len();
-    let ndof = 3 * nat;
+    let displaced = if with_born { nat } else { 0 };
     let translations: Vec<[i32; 3]> = core_bloch.translations().to_vec();
     let q_cart = Vec3::zero();
+    crate::memory::guard_response(
+        basis.nao,
+        3 * displaced + 3,
+        translations.len(),
+        &pbc,
+        scf.unrestricted,
+        options.max_memory_mb,
+    )?;
 
     // The displacement perturbations, exactly as a zone-centre phonon uses them.
-    let (bare, _skeleton) = bare_and_skeleton(
-        molecule,
-        params,
-        &basis,
-        &core,
-        &scf,
-        density,
-        &pbc,
-        q_cart,
-        &translations,
-        dfpt.long_range,
-    )?;
+    let bare = with_born
+        .then(|| {
+            bare_and_skeleton(
+                molecule,
+                params,
+                &basis,
+                &core,
+                &scf,
+                density,
+                &pbc,
+                q_cart,
+                &translations,
+                dfpt.long_range,
+                options.active_field(),
+            )
+        })
+        .transpose()?
+        .map(|(bare, _skeleton)| bare);
 
     let kpoints = response_mesh(&pbc.kmesh, &cell)?;
     let spin_focks = converged_spin_focks(molecule, &basis, params, &core, &scf, density)?;
@@ -2272,6 +2477,7 @@ pub fn born_and_dielectric(
         [0.0; 3],
         q_cart,
     )?;
+    let channels = gapped_or_refused(channels)?;
 
     // The field perturbations, through the commutator — **one per spin channel**.
     //
@@ -2314,13 +2520,19 @@ pub fn born_and_dielectric(
             &tables,
             &translations,
             dfpt,
+            true,
         )
     };
 
     use rayon::prelude::*;
-    let displacement: Vec<(Vec<Vec<CMatrix>>, usize, bool, f64)> = (0..ndof)
+    let displacement: Vec<(Vec<Vec<CMatrix>>, usize, bool, f64)> = (0..3 * displaced)
         .into_par_iter()
-        .map(|j| solve(BareTerm::Local(&bare[j])))
+        .map(|j| {
+            solve(BareTerm::Local {
+                bare: bare.as_ref().expect("built for the displacements"),
+                dof: j,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     let field: Vec<(Vec<Vec<CMatrix>>, usize, bool, f64)> = (0..3)
         .into_par_iter()
@@ -2333,7 +2545,7 @@ pub fn born_and_dielectric(
     for (_, iters, ok, res) in displacement.iter().chain(field.iter()) {
         iterations = iterations.max(*iters);
         converged &= ok;
-        residual = residual.max(*res);
+        residual = worst(residual, *res);
     }
 
     // Born charges. The **explicit** term is the net Mulliken charge, not the core charge: the
@@ -2341,8 +2553,8 @@ pub fn born_and_dielectric(
     // keeps `-n_A delta_ab` alongside `+Z_A delta_ab`. Dropping it would break the acoustic sum
     // rule — and, because it is common to both contraction orders, the "both orders agree" check
     // would not notice.
-    let mut born = Vec::with_capacity(nat);
-    for atom in 0..nat {
+    let mut born = Vec::with_capacity(displaced);
+    for atom in 0..displaced {
         let mut z = crate::math::Mat3::zero();
         for b in 0..3 {
             let response = &displacement[3 * atom + b].0;
@@ -2363,11 +2575,12 @@ pub fn born_and_dielectric(
     for b in 0..3 {
         let electronic = dipole_response(&channels, &commutators, &field[b].0);
         for a in 0..3 {
-            polarizability.set(a, b, electronic[a]);
+            polarizability.set(a, b, electronic[a] * HARTREE_TO_EV);
         }
     }
 
-    // Dielectric tensor: `eps_ab = delta_ab - (4 pi / Omega) d(mu_a)/d(f_b)`.
+    // Dielectric tensor: `eps_ab = delta_ab - (4 pi e^2 / Omega) d(mu_a)/d(f_b)`. In atomic units
+    // `e^2` is one and the polarizability is a volume.
     let volume_bohr3 = cell.volume().unwrap_or(0.0);
     let mut dielectric = crate::math::Mat3::identity();
     if volume_bohr3 > 0.0 {
@@ -2387,6 +2600,7 @@ pub fn born_and_dielectric(
         dielectric,
         polarizability,
         volume_bohr3,
+        lattice: cell.vectors().to_vec(),
         iterations,
         converged,
         residual,
@@ -2453,7 +2667,7 @@ fn dipole_response(
 /// | quantity | definition | convention |
 /// |---|---|---|
 /// | `born[A][(a, b)]` | `d^2 E / d f_a d R_{A,b}` | C-5: **`a` is the field index, `b` the displacement index** |
-/// | `dielectric[(a, b)]` | `delta_ab - (4 pi / Omega) d^2 E / d f_a d f_b` | C-6: the minus follows from C-1 |
+/// | `dielectric[(a, b)]` | `delta_ab - (4 pi e^2 / Omega) d^2 E / d f_a d f_b` | C-6: the minus follows from C-1 |
 ///
 /// The Born charges are nearly free: their electronic part contracts the *displacement* responses,
 /// which a phonon calculation already produces. The dielectric tensor needs the three field
@@ -2467,16 +2681,19 @@ pub struct DfptFieldResult {
     /// **3-D only.** With no cell volume there is no `Omega` to divide by and this is left as the
     /// identity; use [`Self::polarizability`], which is defined in any dimension.
     pub dielectric: crate::math::Mat3,
-    /// `d(mu_a)/d(f_b)` per cell, in `e·Bohr` per `eV/(e·Bohr)` — the raw field response, with no
-    /// volume factor applied.
+    /// `d(mu_a)/d(f_b)` per cell in atomic units, a volume in Bohr³ — the raw field response, with no
+    /// volume factor applied. The sign is MOPAC's (convention C-1), opposite to the physical
+    /// polarizability.
     ///
     /// This is what the solver computes; [`Self::dielectric`] is its 3-D reading. It is the tensor
-    /// to compare against a finite field along a **non-periodic** direction, which is the only
-    /// independent check of the field response that exists (there is no periodic `FIELD=` in
-    /// MOPAC, and in 3-D no direction is free).
+    /// to compare against a finite field along a **non-periodic** direction where no atom has d orbitals.
+    /// `Pm7Options::field` leaves out their p–d term, as MOPAC does, and this has it (convention C-2 in
+    /// `docs/theory.md`).
     pub polarizability: crate::math::Mat3,
-    /// Cell volume in Bohr^3, the `Omega` of the formulae above.
+    /// Cell volume in Bohr^3, the `Omega` of the formulae above; zero for a chain or a slab.
     pub volume_bohr3: f64,
+    /// The lattice vectors, one per periodic direction, in Bohr.
+    pub lattice: Vec<Vec3>,
     pub iterations: usize,
     pub converged: bool,
     pub residual: f64,
@@ -2501,21 +2718,17 @@ impl DfptFieldResult {
 
     /// The material data a LO-TO correction needs.
     ///
-    /// **3-D only.** The non-analytic term's `q -> 0` limit has a different form in one and two
-    /// dimensions, where the macroscopic field of a polarization wave is not simply
-    /// `4 pi (q.Z*) / (q.eps.q)`.
+    /// In a **chain or a slab** the correction at the zone centre is zero, and that is what the
+    /// returned object gives: the field of a polarization wave on a sheet is `2πe²|q|`, and on a line
+    /// `q² ln q`, so both vanish as `q → 0` and the longitudinal and transverse branches meet at the
+    /// zone centre. The splitting opens with a finite slope away from it, and is in
+    /// [`dynamical_matrix_dfpt`] at `q ≠ 0` through the lattice sum, with nothing to add.
     pub fn non_analytic(&self) -> Result<NonAnalytic> {
-        if self.volume_bohr3 <= 0.0 {
-            return Err(Pm7Error::InvalidInput(
-                "the LO-TO non-analytic term needs a 3-D cell with a finite volume; in one and \
-                 two dimensions the q -> 0 limit takes a different form"
-                    .into(),
-            ));
-        }
         Ok(NonAnalytic {
             born: self.born.clone(),
             dielectric: self.dielectric,
             volume_bohr3: self.volume_bohr3,
+            lattice: self.lattice.clone(),
         })
     }
 }
@@ -2551,7 +2764,7 @@ pub struct ExtentDielectric {
 /// result meant computing Born charges to get a number that does not need them.
 ///
 /// In the sign convention this crate uses throughout, which is MOPAC's `FIELD=` (convention C-1),
-/// so `∂μ/∂f` carries the opposite sign to the physical polarizability. [`epsilon_from_polarizability`]
+/// so `∂μ/∂f` carries the opposite sign to the physical polarizability. [`crate::pbc::extent::epsilon_from_polarizability`]
 /// applies that flip once, internally; a caller doing its own conversion has to.
 pub fn polarizability(
     molecule: &Molecule,
@@ -2559,7 +2772,7 @@ pub fn polarizability(
     options: &Pm7Options,
     dfpt: &DfptOptions,
 ) -> Result<crate::math::Mat3> {
-    Ok(born_and_dielectric(molecule, params, options, dfpt)?.polarizability)
+    Ok(field_response(molecule, params, options, dfpt, false)?.polarizability)
 }
 
 /// How much `α` moves when the whole cell is translated — the size of the approximation.
@@ -2613,7 +2826,7 @@ pub fn dielectric_origin_sensitivity(
 /// `ε⁰`, the **static** dielectric tensor: the clamped-ion `ε∞` plus what the ions contribute.
 ///
 /// ```text
-/// ε⁰_ab = ε∞_ab + (4π/Ω) Σ_m (Z*·e_m)_a (Z*·e_m)_b / ω_m²
+/// ε⁰_ab = ε∞_ab + (4πe²/Ω) Σ_m (Z*·e_m)_a (Z*·e_m)_b / ω_m²
 /// ```
 ///
 /// summed over the optical modes `m` of the zone-centre dynamical matrix, with `e_m` the
@@ -2628,9 +2841,9 @@ pub fn dielectric_origin_sensitivity(
 ///
 /// **A soft mode makes this large and the geometry is what to check.** The `1/ω²` means a mode
 /// near zero dominates, and a mode near zero in a structure that is not at its minimum is the
-/// structure telling you so. Such a mode is **kept** in the sum and counted in
-/// `soft_optical_modes`, which is reported rather than hidden because an unrelaxed geometry
-/// otherwise returns a number that looks like an answer. `skipped_modes` is the three acoustic
+/// structure telling you so. A mode at or below zero is left out of the sum and counted in
+/// `soft_optical_modes`, because an unrelaxed geometry otherwise returns a number that looks like an
+/// answer. `skipped_modes` is the three acoustic
 /// modes and is always three — through 0.2.2 a magnitude floor decided both, so a genuine soft
 /// optical mode was silently dropped from the sum it dominates.
 ///
@@ -2697,39 +2910,37 @@ pub fn static_dielectric_tensor(
         softest = softest.min(lambda);
         // Mode effective charge `(Z*·e)_a = Σ_{A,b} Z*_A[a][b] e_{Ab} / sqrt(m_A)`. The eigenvector
         // is mass weighted, so undoing the weighting here is what makes this a Cartesian dipole.
-        let mut charge = [0.0_f64; 3];
-        for a in 0..3 {
+        // An eigenvector is defined up to a phase, so the product takes the conjugate of one of them.
+        let mut charge = [(0.0_f64, 0.0_f64); 3];
+        for (a, charge) in charge.iter_mut().enumerate() {
             for row in 0..ndof {
                 let atom = row / 3;
-                let b = row % 3;
-                let (re, _) = vectors.get(row, mode);
-                charge[a] += field.born[atom].get(a, b) * re / masses[atom].sqrt();
+                let weight =
+                    field.born[atom].get(a, row % 3) / (masses[atom] * AMU_TO_ELECTRON_MASS).sqrt();
+                let (re, im) = vectors.get(row, mode);
+                charge.0 += weight * re;
+                charge.1 += weight * im;
             }
         }
         for a in 0..3 {
             for b in 0..3 {
-                ionic.set(a, b, ionic.get(a, b) + charge[a] * charge[b] / lambda);
+                let product = charge[a].0 * charge[b].0 + charge[a].1 * charge[b].1;
+                ionic.set(a, b, ionic.get(a, b) + product / lambda);
             }
         }
     }
 
-    // `4*pi*a0^2/Omega`, which turns the mode sum into a dimensionless susceptibility.
+    // `4 pi e^2 / Omega`, which turns the mode sum into a dimensionless susceptibility: everything is
+    // in atomic units, where `e^2` is one and the sum is a volume.
     //
-    // The conversion is pinned by **Lyddane-Sachs-Teller**, not by dimensional bookkeeping:
-    // `eps_0/eps_inf = (omega_LO/omega_TO)^2` for a cubic diatomic crystal, and every quantity in
-    // that identity reaches this point by a route that does not share this constant -- the LO and
-    // TO frequencies come from the dynamical matrix with and without the non-analytic term.
-    //
-    // The first version of this line was low by 347.01, which is `HARTREE_TO_EV * a0^4` to five
-    // figures. Nothing but the identity said so: an ionic term of 0.000256 against an `eps_inf`
-    // of 1.0119 reads as a small correction to a weakly polarizable crystal, where LST requires
-    // 0.0889 -- two and a half orders of magnitude, wearing the face of a plausible number.
-    //
-    // `tests/static_dielectric.rs` keeps it pinned. A dimensional argument for this factor would
-    // be checking the arithmetic against itself; LST checks it against the phonons.
+    // Lyddane–Sachs–Teller, `eps_0/eps_inf = (omega_LO/omega_TO)^2`, ties this to `eps_inf` and to
+    // the non-analytic term but **cannot fix the constant itself**: all three carry the same
+    // `4 pi e^2/Omega`, and leaving `e^2` out of all three (as v0.2.4 did, a factor of 27) satisfies
+    // the identity exactly. What fixes it is a route with no such constant in it — the dipole a real
+    // field induces in a molecule, and the `q -> 0` limit of the phonons themselves, where the
+    // macroscopic field comes out of the lattice sum. `tests/static_dielectric.rs` holds all of them.
     let volume_bohr3 = field.volume_bohr3;
-    let a0 = crate::constants::ANGSTROM_TO_BOHR;
-    let scale = 2.0 * std::f64::consts::TAU * a0 * a0 / volume_bohr3;
+    let scale = 4.0 * std::f64::consts::PI / volume_bohr3;
     let mut epsilon = field.dielectric;
     for a in 0..3 {
         for b in 0..3 {
@@ -2818,7 +3029,7 @@ pub struct StaticDielectric {
     /// weights them hardest. Reported rather than hidden: a `1/ω²` over a negative eigenvalue
     /// returns a tensor with the wrong sign, wearing the face of an answer.
     pub soft_optical_modes: usize,
-    /// The smallest `ω²` that *was* kept, in eV/(Å²·amu). Small means the answer is dominated by
+    /// The smallest `ω²` that *was* kept, in atomic units (Hartree/(Bohr²·mₑ)). Small means the answer is dominated by
     /// one nearly-soft mode and is correspondingly sensitive to the geometry.
     pub softest_kept: f64,
 }
@@ -2899,11 +3110,14 @@ pub fn dielectric_with_extent(
 pub struct NonAnalytic {
     pub born: Vec<crate::math::Mat3>,
     pub dielectric: crate::math::Mat3,
+    /// Zero for a chain or a slab, whose correction is zero.
     pub volume_bohr3: f64,
+    /// The lattice vectors, one per periodic direction, in Bohr.
+    pub lattice: Vec<Vec3>,
 }
 
 impl NonAnalytic {
-    /// `D^NA_{Aa,Bb}(q_hat)` per convention C-7, in eV/Bohr^2 — i.e. **force constants**, before
+    /// `D^NA_{Aa,Bb}(q_hat)` per convention C-7, in Hartree/Bohr^2 — i.e. **force constants**, before
     /// any mass weighting.
     ///
     /// The **field** index of `Z*` contracts with `q_hat`; the displacement index is the
@@ -2918,6 +3132,28 @@ impl NonAnalytic {
             ));
         }
         let q = q * (1.0 / norm);
+        // A phonon travels in the directions the crystal repeats in, so its wavevector has no
+        // component along the others.
+        let mut across = q;
+        let mut axes: Vec<Vec3> = Vec::with_capacity(3);
+        for v in &self.lattice {
+            let mut e = *v;
+            for other in &axes {
+                e -= *other * other.dot(*v);
+            }
+            let e = e * (1.0 / e.norm());
+            across -= e * e.dot(q);
+            axes.push(e);
+        }
+        if across.norm() > 1.0e-6 {
+            return Err(Pm7Error::InvalidInput(format!(
+                "the LO-TO direction {q_hat:?} points out of the periodic directions of this cell, \
+                 and a phonon wavevector lies in them"
+            )));
+        }
+        if self.volume_bohr3 <= 0.0 {
+            return Ok(CMatrix::zeros(3 * self.born.len()));
+        }
         let mut denominator = 0.0;
         for a in 0..3 {
             for b in 0..3 {
@@ -3061,9 +3297,12 @@ fn field_commutator_blocks(
 /// self-consistent kernel `K[dP]` is an ordinary local potential either way and is untouched.
 #[derive(Clone, Copy)]
 enum BareTerm<'a> {
-    /// A local AO operator, Bloch-summed at each k. Spin-independent: a nucleus does not know
-    /// which channel it is perturbing.
-    Local(&'a ComplexBlocks),
+    /// A local AO operator, Bloch-summed at each k: a displacement `dof`, one operator per spin
+    /// channel (see [`bare_and_skeleton`]).
+    Local {
+        bare: &'a [Vec<ComplexBlocks>],
+        dof: usize,
+    },
     /// `-r_a`, supplied as the commutator `[H^σ, r_a]`, **one per spin channel**. The minus is
     /// the sign of the electronic dipole operator `D_a = -r_a` that a field couples to
     /// (convention C-2).
@@ -3080,7 +3319,7 @@ impl BareTerm<'_> {
     /// The perturbation this spin channel sees.
     fn blocks(&self, spin: usize) -> &ComplexBlocks {
         match self {
-            Self::Local(b) => b,
+            Self::Local { bare, dof } => &bare[spin][*dof],
             Self::Field(per_spin) => {
                 debug_assert!(spin < per_spin.len(), "one commutator per spin channel");
                 &per_spin[spin]
@@ -3097,15 +3336,13 @@ impl BareTerm<'_> {
 /// Solve the self-consistent response to one perturbation.
 ///
 /// `channels` holds **one band set per spin**: a single entry for a closed shell, two for an
-/// unrestricted one. That is the only structural difference between RHF and UHF here, because
-/// with integer occupations there is no chemical potential in the response at all — the shared
-/// `E_F` is how the *ground state* was filled, and the response of a gapped system moves no
-/// electrons across it. What the two channels do share is the **Coulomb** half of the kernel;
-/// exchange sees only its own spin. So the loop below carries two densities and builds two
-/// kernels from `(total, same-spin)`.
+/// unrestricted one. What the two channels share is the **Coulomb** half of the kernel; exchange
+/// sees only its own spin. So the loop below carries two densities and builds two kernels from
+/// `(total, same-spin)`. Each channel keeps its own electron count and, in a metal at the zone
+/// centre, its own shift of the Fermi level (`zone_centre`; see [`band_response`]).
 ///
-/// The returned per-k response is the **total**, summed over spins, which is what every caller
-/// contracts against — the perturbation itself is spin-independent.
+/// The returned per-k response is **per spin**: the perturbation is too, so a caller contracts each
+/// with its own.
 /// `C(k+q)† Δh C(k)`, the bare perturbation in the band basis of the coupled pair.
 ///
 /// Rows sit at `k + q`, columns at `k`. The bare term and the kernel are projected **separately**,
@@ -3122,12 +3359,10 @@ impl BareTerm<'_> {
 /// raw commutator in as though it were a potential, with neither the denominator nor the sign.
 /// Born charges did not notice, because they use the field on one side only; the dielectric tensor
 /// came out with the wrong sign.
-fn project_bare_term(bare: &BareTerm<'_>, spin: usize, band: &BandPair, nao: usize) -> CMatrix {
-    let mut projected = band
-        .c_kq
-        .adjoint()
-        .matmul(&bare.blocks(spin).at_k(&band.k).matmul(&band.c_k));
-    if bare.is_field() {
+fn project_bare_term(bare_at_k: &CMatrix, is_field: bool, band: &BandPair) -> CMatrix {
+    let nao = bare_at_k.n;
+    let mut projected = band.c_kq.adjoint().matmul(&bare_at_k.matmul(&band.c_k));
+    if is_field {
         for m in 0..nao {
             for n in 0..nao {
                 let de = band.eps_kq[m] - band.eps_k[n];
@@ -3146,6 +3381,71 @@ fn project_bare_term(bare: &BareTerm<'_>, spin: usize, band: &BandPair, nao: usi
     projected
 }
 
+/// `ΔP(k)` of one spin channel in the band basis, from the perturbing potential `v` in it.
+///
+/// `ΔP_mn = [f_n − f_m]/[ε_n − ε_m] v_mn`, for every pair: both the occupied–empty and the
+/// empty–occupied blocks, and in a metal the pairs inside the Fermi surface too, with the slope `f′`
+/// where the two are degenerate ([`Filling::weight`]).
+///
+/// At the zone centre the perturbation can also move the Fermi level, and must: without it the
+/// diagonal terms `f′_n v_nn` change the number of electrons. The shift
+///
+/// ```text
+/// δμ = Σ_k w_k Σ_n f′_n v_nn / Σ_k w_k Σ_n f′_n
+/// ```
+///
+/// is what makes `Tr ΔP` vanish, and enters as `−f′_n δμ` on the diagonal. Away from the zone centre
+/// a perturbation has no uniform component and there is nothing to shift. Without partly filled
+/// states every `f′` is zero and so is the correction.
+fn band_response(
+    bands: &[BandPair],
+    projected: &[std::borrow::Cow<'_, CMatrix>],
+    zone_centre: bool,
+) -> Vec<CMatrix> {
+    let mut out: Vec<CMatrix> = bands
+        .iter()
+        .zip(projected)
+        .map(|(band, v)| {
+            let mut response = CMatrix::zeros(v.n);
+            for m in 0..v.n {
+                let at_kq = (band.eps_kq[m], band.occ_kq[m]);
+                for n in 0..v.n {
+                    let weight = band.filling.weight((band.eps_k[n], band.occ_k[n]), at_kq);
+                    if weight != 0.0 {
+                        let (re, im) = v.get(m, n);
+                        response.set(m, n, weight * re, weight * im);
+                    }
+                }
+            }
+            response
+        })
+        .collect();
+    if !zone_centre {
+        return out;
+    }
+    // The mesh is uniform, so its weight cancels.
+    let slopes: Vec<Vec<f64>> = bands
+        .iter()
+        .map(|band| band.eps_k.iter().map(|&e| band.filling.slope(e)).collect())
+        .collect();
+    let states: f64 = slopes.iter().flatten().sum();
+    if states.abs() < 1.0e-14 {
+        return out;
+    }
+    let moved: f64 = out
+        .iter()
+        .map(|r| (0..r.n).map(|n| r.get(n, n).0).sum::<f64>())
+        .sum();
+    let shift = moved / states;
+    for (response, slope) in out.iter_mut().zip(&slopes) {
+        for (n, f) in slope.iter().enumerate() {
+            let (re, im) = response.get(n, n);
+            response.set(n, n, re - f * shift, im);
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_one(
     bare: BareTerm<'_>,
@@ -3157,32 +3457,27 @@ fn solve_one(
     tables: &ResponseTables,
     translations: &[[i32; 3]],
     dfpt: &DfptOptions,
+    zone_centre: bool,
 ) -> Result<(Vec<Vec<CMatrix>>, usize, bool, f64)> {
     let nao = basis.nao;
     let spins = channels.len();
     debug_assert!(spins == 1 || spins == 2, "one or two spin channels");
     let n_k = channels[0].len();
     let weight = 1.0 / n_k as f64;
-    let fresh = || -> Result<Vec<ComplexBlocks>> {
-        (0..spins)
-            .map(|_| ComplexBlocks::new(translations.to_vec(), nao))
-            .collect()
-    };
-    let mut delta_p = fresh()?;
+    let sampling = Sampling::of(channels[0].iter().map(|band| &band.k), translations);
+    let nothing = ComplexBlocks::new(translations.to_vec(), nao)?;
+    let fresh = || vec![nothing.clone(); spins];
+    let mut delta_p = fresh();
     let mut previous = delta_p.clone();
     let mut per_k: Vec<Vec<CMatrix>> = vec![vec![CMatrix::zeros(nao); n_k]; spins];
-    let mut diis: Vec<ResponseDiis> = (0..spins).map(|_| ResponseDiis::new(12)).collect();
+    let mut mixer = ResponseMixer::new(18);
 
-    // The response is a **linear** fixed point, `dp = L[bare + K[dp]]`. Plain iteration converges
-    // if and only if the spectral radius of `L K` is below one — and when it is not, it does not
-    // wander, it **diverges geometrically**. Left alone it will run the full iteration budget and
-    // hand back a number like `1e33` with `converged: false` in a field nobody reads.
-    //
-    // Damping to `dp <- (1-a) dp + a F[dp]` turns an eigenvalue `lam` into `(1-a) + a lam`, which
-    // is inside the unit circle for small `a` whenever `lam` is real and **negative** — the common
-    // case, since an over-screening kernel overshoots and alternates. It cannot rescue a real
-    // `lam > 1`: no `a > 0` shrinks `1 + a(lam - 1)`. So the ladder is a genuine fix for one
-    // failure mode and a fast, honest detector for the other, rather than a hope.
+    // The response is a **linear** fixed point, `dp = L[bare + K[dp]]`, and the mixer solves it as
+    // one: it does not need the spectral radius of `L K` to be below one, only that the equation has
+    // a solution. The step length of what is left over still matters when the mode count is larger
+    // than the history, so a run that stops short is retried with a shorter one before it is
+    // reported as a failure.
+    dfpt.validate()?;
     let ladder = [dfpt.mixing, 0.35, 0.12, 0.04];
     let mut best: Option<(Vec<Vec<CMatrix>>, usize, f64)> = None;
     let mut spent = 0usize;
@@ -3200,9 +3495,11 @@ fn solve_one(
             .iter()
             .enumerate()
             .map(|(spin, bands)| {
+                let bare_at = bare.blocks(spin).at_points(&sampling);
                 bands
                     .iter()
-                    .map(|band| project_bare_term(&bare, spin, band, nao))
+                    .zip(&bare_at)
+                    .map(|(band, at_k)| project_bare_term(at_k, bare.is_field(), band))
                     .collect()
             })
             .collect()
@@ -3210,12 +3507,12 @@ fn solve_one(
 
     for (rung, &mixing) in ladder.iter().enumerate() {
         if rung > 0 {
-            // A fresh start: a diverged history is worse than none, and DIIS extrapolating from
+            // A fresh start: a diverged history is worse than none, and the mixer extrapolating from
             // it would carry the divergence straight into the retry.
-            delta_p = fresh()?;
+            delta_p = fresh();
             previous = delta_p.clone();
             per_k = vec![vec![CMatrix::zeros(nao); n_k]; spins];
-            diis = (0..spins).map(|_| ResponseDiis::new(12)).collect();
+            mixer = ResponseMixer::new(18);
             if trace {
                 eprintln!("dfpt: retrying with mixing {mixing}");
             }
@@ -3253,91 +3550,53 @@ fn solve_one(
                 Some(built)
             };
 
-            let mut next = fresh()?;
+            let mut next = fresh();
             let mut residual = 0.0_f64;
             for spin in 0..spins {
                 let bands = &channels[spin];
                 let kernel = kernels.as_ref().map(|k| &k[spin]);
-                for (slot, band) in bands.iter().enumerate() {
-                    // Into the band basis of the coupled pair: rows at `k + q`, columns at `k`.
-                    // The bare half was projected once, before the iteration; see
-                    // [`project_bare_term`] for why the two halves are projected separately.
-                    let combined;
-                    let projected: &CMatrix = if let Some(k) = kernel {
+                // Into the band basis of the coupled pair: rows at `k + q`, columns at `k`.
+                // The bare half was projected once, before the iteration; see
+                // [`project_bare_term`] for why the two halves are projected separately.
+                let kernel_at = kernel.map(|kernel| kernel.at_points(&sampling));
+                let projected: Vec<std::borrow::Cow<'_, CMatrix>> = bands
+                    .iter()
+                    .zip(&bare_projected[spin])
+                    .enumerate()
+                    .map(|(slot, (band, bare))| {
+                        let Some(kernel_at) = &kernel_at else {
+                            return std::borrow::Cow::Borrowed(bare);
+                        };
                         let extra = band
                             .c_kq
                             .adjoint()
-                            .matmul(&k.at_k(&band.k).matmul(&band.c_k));
-                        let mut sum = bare_projected[spin][slot].clone();
-                        for m in 0..nao {
-                            for n in 0..nao {
-                                let (ar, ai) = sum.get(m, n);
-                                let (br, bi) = extra.get(m, n);
-                                sum.set(m, n, ar + br, ai + bi);
-                            }
-                        }
-                        combined = sum;
-                        &combined
-                    } else {
-                        &bare_projected[spin][slot]
-                    };
-
-                    // Linear response. Both the occupied–empty and empty–occupied blocks contribute: the
-                    // second is the response of the bra at `k + q`, and dropping it halves the answer.
-                    let mut response = CMatrix::zeros(nao);
-                    for m in 0..nao {
-                        let f_m = band.occ_kq[m];
-                        for n in 0..nao {
-                            let f_n = band.occ_k[n];
-                            let df = f_n - f_m;
-                            if df == 0.0 {
-                                continue;
-                            }
-                            let de = band.eps_k[n] - band.eps_kq[m];
-                            if de.abs() < 1.0e-8 {
-                                continue;
-                            }
-                            let (re, im) = projected.get(m, n);
-                            response.set(m, n, df * re / de, df * im / de);
-                        }
-                    }
-                    let ao = band.c_kq.matmul(&response.matmul(&band.c_k.adjoint()));
-                    per_k[spin][slot] = ao.clone();
-
-                    // Back to real space, for the kernel: `Δp(T) = Σ_k w_k e^{−i k·T} ΔP(k)`.
-                    //
-                    // This is a *replicating* transform — the result is the same in every cell of a
-                    // Born–von Kármán residue class, which is what the kernel wants when it reads one
-                    // block at a time. It is emphatically **not** invertible by summing the stored
-                    // translations back up: the block set is far larger than the k mesh, so a Bloch sum
-                    // over it multiplies by the number of translations per class. The second-order energy
-                    // therefore contracts `ΔP(k)` directly, never a round trip through real space.
-                    for t in translations {
-                        let phase = -band.k.phase(*t);
-                        let (c, s) = (phase.cos(), phase.sin());
-                        for i in 0..nao {
-                            for j in 0..nao {
-                                let (xr, xi) = ao.get(i, j);
-                                next[spin].add(
-                                    *t,
-                                    i,
-                                    j,
-                                    [weight * (xr * c - xi * s), weight * (xr * s + xi * c)],
-                                );
-                            }
-                        }
-                    }
+                            .matmul(&kernel_at[slot].matmul(&band.c_k));
+                        let mut sum = bare.clone();
+                        add_turned(&mut sum, &extra, (1.0, 0.0));
+                        std::borrow::Cow::Owned(sum)
+                    })
+                    .collect();
+                let responses = band_response(bands, &projected, zone_centre);
+                for (slot, (band, response)) in bands.iter().zip(&responses).enumerate() {
+                    per_k[spin][slot] = band.c_kq.matmul(&response.matmul(&band.c_k.adjoint()));
                 }
-                residual = residual.max(next[spin].rms_diff(&previous[spin]));
+                // Back to real space, for the kernel: `Δp(T) = Σ_k w_k e^{−i k·T} ΔP(k)`.
+                //
+                // This is a *replicating* transform — the result is the same in every cell of a
+                // Born–von Kármán residue class, which is what the kernel wants when it reads one
+                // block at a time. It is emphatically **not** invertible by summing the stored
+                // translations back up: the block set is far larger than the k mesh, so a Bloch sum
+                // over it multiplies by the number of translations per class. The second-order energy
+                // therefore contracts `ΔP(k)` directly, never a round trip through real space.
+                next[spin].set_from_points(&sampling, &per_k[spin], weight);
+                residual = worst(residual, next[spin].rms_diff(&previous[spin]));
             }
 
             if trace {
                 eprintln!("dfpt iter {iteration:3} mixing {mixing} residual {residual:.6e}");
             }
             spent += 1;
-            for spin in 0..spins {
-                delta_p[spin] = diis[spin].next(&previous[spin], &next[spin], mixing);
-            }
+            delta_p = mixer.next(&previous, &next, mixing);
             previous = delta_p.clone();
             if residual < dfpt.tolerance {
                 return Ok((per_k, spent, true, residual));
@@ -3438,7 +3697,7 @@ mod tests {
         let params = Pm7Parameters::method("pm7-".parse().unwrap()).unwrap();
         let options = Pm7Options {
             method: "pm7-".parse().unwrap(),
-            e_tol: 1.0e-12,
+            e_tol: 3.7e-14,
             p_tol: 1.0e-10,
             max_scf: 800,
             pbc: Some(PbcOptions {
@@ -3510,6 +3769,7 @@ mod tests {
                 q_cart,
                 &translations,
                 LongRange::Auto,
+                None,
             )
             .unwrap();
             let (violation, scale) = hermiticity(&skeleton);
@@ -3668,6 +3928,7 @@ mod tests {
             Vec3::zero(),
             &translations,
             LongRange::Auto,
+            None,
         )
         .unwrap();
         let reference = crate::hessian_pbc::derivative_fock(
@@ -3685,7 +3946,7 @@ mod tests {
             weight: 1.0,
             time_reversal_pair: false,
         };
-        for (j, block) in bare.iter().enumerate() {
+        for (j, block) in bare[0].iter().enumerate() {
             let summed = block.at_k(&gamma);
             let mut worst = 0.0_f64;
             let mut imaginary = 0.0_f64;
@@ -3718,7 +3979,7 @@ mod tests {
         let params = Pm7Parameters::method("pm7-".parse().unwrap()).unwrap();
         let options = Pm7Options {
             method: "pm7-".parse().unwrap(),
-            e_tol: 1.0e-12,
+            e_tol: 3.7e-14,
             p_tol: 1.0e-8,
             max_scf: 800,
             pbc: Some(PbcOptions {
@@ -3745,6 +4006,7 @@ mod tests {
             Vec3::zero(),
             &translations,
             LongRange::Auto,
+            None,
         )
         .unwrap();
 
@@ -3791,7 +4053,7 @@ mod tests {
             let up = fock_at(&displaced(1.0));
             let down = fock_at(&displaced(-1.0));
             for k in [&gamma, &boundary] {
-                let mine = bare[dof].at_k(k);
+                let mine = bare[0][dof].at_k(k);
                 let a = up.at_k(k);
                 let b = down.at_k(k);
                 let mut worst = 0.0_f64;
@@ -3847,6 +4109,18 @@ mod tests {
                 }
             }
         }
+        // A density sampled on a mesh repeats with the Born–von Kármán cell: every translation of a
+        // residue class carries the same block. The kernel is only asked about such densities.
+        let divisions = pbc.kmesh.divisions();
+        for class in 0..divisions.iter().product::<usize>() {
+            let members: Vec<usize> = (0..translations.len())
+                .filter(|&i| crate::hamiltonian::bvk_class(translations[i], divisions) == class)
+                .collect();
+            let block = real_delta.block(members[0]).clone();
+            for &i in &members[1..] {
+                *real_delta.block_mut(i) = block.clone();
+            }
+        }
         real_delta.symmetrize();
         for (index, t) in translations.iter().enumerate() {
             for i in 0..basis.nao {
@@ -3893,27 +4167,30 @@ mod tests {
         )
         .unwrap();
 
+        // Compared at the points of the mesh, where the response is used: which image of a residue
+        // class a block sits at makes no difference there, and the two builds place it differently.
         let mut worst = 0.0_f64;
-        let mut imaginary = 0.0_f64;
         let mut scale = 0.0_f64;
-        for (index, _t) in translations.iter().enumerate() {
+        for k in pbc
+            .kmesh
+            .expand_unfolded(&molecule.cell.unwrap())
+            .unwrap()
+            .points
+        {
+            let expected = crate::scf_pbc::sub_blocks(&f1, &f0).at_k(&k);
+            let mine = got.at_k(&k);
             for i in 0..basis.nao {
                 for j in 0..basis.nao {
-                    let expected = f1.block(index)[(i, j)] - f0.block(index)[(i, j)];
-                    let mine = got.re.block(index)[(i, j)];
-                    scale = scale.max(expected.abs());
-                    worst = worst.max((mine - expected).abs());
-                    imaginary = imaginary.max(got.im.block(index)[(i, j)].abs());
+                    let (er, ei) = expected.get(i, j);
+                    let (mr, mi) = mine.get(i, j);
+                    scale = scale.max(er.abs());
+                    worst = worst.max((mr - er).abs()).max((mi - ei).abs());
                 }
             }
         }
         assert!(
-            imaginary < 1e-12,
-            "the Γ kernel produced an imaginary part {imaginary:.3e}"
-        );
-        assert!(
             worst < 1e-9 * scale.max(1.0),
-            "the Γ kernel differs from F(P+ΔP) − F(P) by {worst:.3e} (values up to {scale:.3e})"
+            "the kernel differs from F(P+ΔP) − F(P) by {worst:.3e} (values up to {scale:.3e})"
         );
     }
 
@@ -3943,6 +4220,7 @@ mod tests {
             Vec3::zero(),
             &translations,
             LongRange::Auto,
+            None,
         )
         .unwrap();
 

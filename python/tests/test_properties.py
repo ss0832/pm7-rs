@@ -13,10 +13,11 @@ import numpy as np
 import pytest
 
 import pm7_rs
-from pm7_rs import native
+import angstrom as native
 
 WATER_Z = [8, 1, 1]
 WATER_R = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]
+WATER_BOHR = np.array(WATER_R) * pm7_rs.constants.ANGSTROM_TO_BOHR
 H2S_Z = [16, 1, 1]
 H2S_R = [[0.0, 0.0, 0.0], [1.34, 0.0, 0.0], [-0.35, 1.29, 0.0]]
 
@@ -79,7 +80,7 @@ def test_a_charged_species_is_recentred_like_mopac():
     # A neutral molecule cannot see the setting at all.
     a = native.single_point(WATER_Z, WATER_R, dipole_origin="coordinates")
     b = native.single_point(WATER_Z, WATER_R, dipole_origin="com")
-    assert a["dipole_debye"] == b["dipole_debye"]
+    assert np.array_equal(a["dipole_debye"], b["dipole_debye"])
 
 
 def test_an_unknown_dipole_origin_is_rejected():
@@ -156,24 +157,24 @@ class _Counter:
 
     def __init__(self, monkeypatch):
         self.calls = 0
-        real = native.vibrations
+        real = pm7_rs.native.vibrations
 
         def counted(*args, **kwargs):
             self.calls += 1
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(native, "vibrations", counted)
+        monkeypatch.setattr(pm7_rs.native, "vibrations", counted)
 
 
 def test_constructing_vibrations_computes_nothing(monkeypatch):
     counter = _Counter(monkeypatch)
-    pm7_rs.Vibrations(WATER_Z, WATER_R)
+    pm7_rs.Vibrations(WATER_Z, WATER_BOHR)
     assert counter.calls == 0
 
 
 def test_many_attribute_accesses_cost_one_calculation(monkeypatch):
     counter = _Counter(monkeypatch)
-    v = pm7_rs.Vibrations(WATER_Z, WATER_R)
+    v = pm7_rs.Vibrations(WATER_Z, WATER_BOHR)
     _ = v.frequencies_cm
     _ = v.ir_intensities_km_per_mol
     _ = v.hessian_ev_per_angstrom2
@@ -183,11 +184,11 @@ def test_many_attribute_accesses_cost_one_calculation(monkeypatch):
 
 
 def test_the_orbital_response_is_opt_in_and_says_so():
-    v = pm7_rs.Vibrations(WATER_Z, WATER_R)
+    v = pm7_rs.Vibrations(WATER_Z, WATER_BOHR)
     with pytest.raises(AttributeError, match="orbital_response=True"):
         _ = v.orbital_response
 
-    wanted = pm7_rs.Vibrations(WATER_Z, WATER_R, orbital_response=True)
+    wanted = pm7_rs.Vibrations(WATER_Z, WATER_BOHR, orbital_response=True)
     u = wanted.orbital_response
     # (3N, n_vir, n_occ): water has 9 degrees of freedom, 4 occupied and 2 virtual orbitals.
     assert u.shape == (9, 2, 4)
@@ -195,6 +196,6 @@ def test_the_orbital_response_is_opt_in_and_says_so():
 
 def test_the_lazy_wrapper_agrees_with_the_plain_function():
     plain = native.vibrations(WATER_Z, WATER_R, ir=True, modes=True)
-    lazy = pm7_rs.Vibrations(WATER_Z, WATER_R)
+    lazy = pm7_rs.Vibrations(WATER_Z, WATER_BOHR)
     assert np.allclose(lazy.frequencies_cm, plain["frequencies_cm"])
     assert np.allclose(lazy.ir_intensities_km_per_mol, plain["ir_intensities_km_per_mol"])

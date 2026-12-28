@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! How the EH+ derivatives behave as each of its angles approaches a singular configuration.
-//! Reports; asserts nothing.
-//!
-//! `cargo test --release --test hbond_singularity -- --nocapture --ignored`
+//! Prints the table of `docs/singularities.md` with `--nocapture`, and holds what that page concludes
+//! from it.
 //!
 //! Two different angles can go singular and they are not the same problem:
 //!
@@ -56,7 +55,9 @@ fn straight_acceptor(tilt: f64) -> Molecule {
     ])
 }
 
-fn sweep(label: &str, geometry: impl Fn(f64) -> Molecule) {
+/// Energy, largest derivative, and the worst deviation from it relative to that, at tilts of 1e-1, 1e-2, …
+fn sweep(label: &str, geometry: impl Fn(f64) -> Molecule) -> Vec<(f64, f64, f64)> {
+    let mut rows = Vec::new();
     println!("\n=== {label} ===");
     println!(" tilt   E (kcal)      worst |analytic - FD|   relative   FD scale");
     for exponent in 1..=10 {
@@ -95,18 +96,33 @@ fn sweep(label: &str, geometry: impl Fn(f64) -> Molecule) {
             loudest.0,
             ["x", "y", "z"][loudest.1]
         );
+        rows.push((energy, scale, worst / scale));
     }
+    rows
 }
 
 #[test]
-#[ignore = "diagnostic"]
-fn eh_plus_derivative_error_near_each_singular_angle() {
-    sweep(
+fn eh_plus_derivatives_near_each_singular_angle() {
+    let donor = sweep(
         "D-H...A straight (cos theta: smooth maximum)",
         straight_donor,
     );
-    sweep(
+    assert!(donor.iter().all(|(_, _, deviation)| *deviation < 1.0e-7));
+
+    let acceptor = sweep(
         "R-X...H straight (sin theta: genuine corner)",
         straight_acceptor,
     );
+    // The analytic gradient follows a derivative that grows tenfold with each decade.
+    for (row, bound) in acceptor.iter().zip([1.0e-7, 1.0e-5, 1.0e-3]) {
+        assert!(row.2 < bound, "deviation {} against {bound}", row.2);
+    }
+    for pair in acceptor[..4].windows(2) {
+        let growth = pair[1].1 / pair[0].1;
+        assert!((7.0..12.0).contains(&growth), "growth {growth}");
+    }
+    // The energy approaches a limit, and jumps when the dihedral's other branch takes over.
+    assert!((acceptor[4].0 - acceptor[5].0).abs() < 1.0e-4);
+    let jump = acceptor[6].0 - acceptor[5].0;
+    assert!((0.2..0.3).contains(&jump), "jump {jump}");
 }

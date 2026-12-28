@@ -6,7 +6,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import pm7_rs
+import angstrom as pm7_rs
 
 WATER_Z = [8, 1, 1]
 WATER_XYZ = [[0.0, 0.0, 0.0], [0.9584, 0.0, 0.0], [-0.239987, 0.927846, 0.0]]
@@ -204,3 +204,25 @@ def test_molecular_hessian_and_frequencies_still_work():
         pm7_rs.frequencies(WATER_Z, WATER_XYZ, projection="translations")["frequencies_cm"]
     )
     assert partial.size == 6
+
+
+def test_the_type_stub_declares_every_compiled_signature():
+    """`_native.pyi` is written by hand; positional calls go wrong when its order drifts."""
+    import ast
+    import inspect
+    from pathlib import Path
+
+    from pm7_rs import _native
+
+    stub = ast.parse(Path(_native.__file__).with_name("_native.pyi").read_text(encoding="utf-8"))
+    declared = {
+        node.name: [a.arg for a in node.args.args + node.args.kwonlyargs]
+        for node in stub.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    compiled = {
+        name: list(inspect.signature(getattr(_native, name)).parameters)
+        for name in dir(_native)
+        if not name.startswith("_") and callable(getattr(_native, name))
+    }
+    assert declared == compiled

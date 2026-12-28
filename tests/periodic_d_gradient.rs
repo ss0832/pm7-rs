@@ -47,10 +47,12 @@
 //! iterations and `E(-) = -958.3988715` after 199 -- a 2.9e-3 eV "energy difference" that is
 //! entirely a change of solution, and which reads as a 0.24 eV/Bohr force error if believed.
 
+mod ev_units;
+use ev_units::closed_form_gradient;
 use pm7_rs::constants::ANGSTROM_TO_BOHR;
 use pm7_rs::math::Vec3;
 use pm7_rs::pbc::{KMesh, PbcOptions};
-use pm7_rs::{closed_form_gradient, run_pm7, Atom, Cell, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{run_pm7, Atom, Cell, Molecule, Pm7Options, Pm7Parameters};
 
 fn options(mesh: usize, p_tol: f64) -> Pm7Options {
     Pm7Options {
@@ -108,8 +110,8 @@ fn a_converged_scf_gives_the_symmetry_required_zero_force() {
         let worst = max_force(&molecule, &params, &options(4, 1.0e-10));
         eprintln!("{label}: max |F| at p_tol 1e-10 = {worst:.4e} eV/Bohr");
         // Measured: diamond 6.3e-11, ZnS 5.6e-8. The bound is set by ZnS, whose SCF is hard
-        // enough that the residual density error is still visible here -- three orders below the
-        // 1.1e-4 the default tolerance leaves, which is the statement being made. Diamond shows
+        // enough that the residual density error is still visible here -- two orders below the
+        // 1.6e-5 the default tolerance leaves, which is the statement being made. Diamond shows
         // what a well-behaved cell does on the same test.
         assert!(
             worst < 1.0e-7,
@@ -124,7 +126,7 @@ fn a_converged_scf_gives_the_symmetry_required_zero_force() {
 /// matter at the default tolerance.
 ///
 /// This is the finding worth keeping: a periodic force is only as converged as its density, and
-/// `p_tol = 1e-7` leaves a symmetry-breaking force of `1e-4 eV/Bohr` on a cell whose SCF is hard.
+/// `p_tol = 1e-7` leaves a symmetry-breaking force of `2e-5 eV/Bohr` on a cell whose SCF is hard.
 #[test]
 fn a_loose_scf_tolerance_shows_up_as_a_symmetry_breaking_force() {
     let params = Pm7Parameters::standard().unwrap();
@@ -138,8 +140,8 @@ fn a_loose_scf_tolerance_shows_up_as_a_symmetry_breaking_force() {
          if it no longer does, the SCF got better and this test should record the new numbers"
     );
     assert!(
-        tight < loose * 1.0e-3,
-        "tightening the density tolerance by three orders should remove the force: \
+        tight < loose * 1.0e-2 && tight < 1.0e-7,
+        "tightening the density tolerance by three orders should all but remove the force: \
          {loose:.3e} -> {tight:.3e}"
     );
 }

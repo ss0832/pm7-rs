@@ -30,7 +30,7 @@ fn at(z: u8, x: f64, y: f64, z_: f64) -> Atom {
 fn tight(charge: f64) -> Pm7Options {
     Pm7Options {
         charge,
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 800,
         ..Default::default()
@@ -100,13 +100,22 @@ fn cases() -> Vec<Case> {
 /// MOPAC prints the dipole to three decimals, so the threshold sits just above that.
 const TOLERANCE: f64 = 2.0e-3;
 
+/// The breakdown is in e·Bohr; MOPAC prints Debye.
+fn in_debye(mut parts: pm7_rs::DipoleBreakdown) -> pm7_rs::DipoleBreakdown {
+    let debye = pm7_rs::constants::AU_DIPOLE_TO_DEBYE;
+    parts.point_charge = parts.point_charge * debye;
+    parts.sp_hybrid = parts.sp_hybrid * debye;
+    parts.pd_hybrid = parts.pd_hybrid * debye;
+    parts
+}
+
 #[test]
 fn the_dipole_breakdown_matches_mopac() {
     let params = Pm7Parameters::standard().unwrap();
     for (name, atoms, charge, point_charge, hybrid, sum) in cases() {
         let molecule = Molecule::new(atoms);
         let result = run_pm7(&molecule, &params, &tight(charge)).unwrap();
-        let parts = result.dipole;
+        let parts = in_debye(result.dipole);
         for axis in 0..3 {
             let combined_hybrid = parts.sp_hybrid.get(axis) + parts.pd_hybrid.get(axis);
             assert!(
@@ -141,7 +150,7 @@ fn the_pd_term_is_large_enough_that_omitting_it_would_be_obvious() {
         at(1, 1.34, 0.0, 0.0),
         at(1, -0.35, 1.29, 0.0),
     ]);
-    let parts = run_pm7(&molecule, &params, &tight(0.0)).unwrap().dipole;
+    let parts = in_debye(run_pm7(&molecule, &params, &tight(0.0)).unwrap().dipole);
     assert!(
         parts.pd_hybrid.norm() > 0.5,
         "the p-d hybrid term should be ~1 D for H2S, got {:?}",

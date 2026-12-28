@@ -121,11 +121,11 @@ def test_phonons_and_dfpt_are_cached_per_argument(monkeypatch):
     assert dfpt.calls == 1
     again = atoms.calc.get_dfpt([[0.0, 0.0, 0.0]])
     assert dfpt.calls == 1, "the same q path was solved twice"
-    assert again["frequencies_cm"] == first["frequencies_cm"]
+    assert np.array_equal(again["frequencies_cm"], first["frequencies_cm"])
 
     other = atoms.calc.get_dfpt([[1.0 / 3.0, 0.0, 0.0]])
     assert dfpt.calls == 2, "a different q path must actually be solved"
-    assert other["frequencies_cm"] != first["frequencies_cm"]
+    assert not np.array_equal(other["frequencies_cm"], first["frequencies_cm"])
 
     # And moving the atoms invalidates it.
     atoms.positions[1, 0] += 0.02

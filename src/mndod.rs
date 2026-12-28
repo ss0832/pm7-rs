@@ -605,6 +605,23 @@ pub struct DShellInput {
     pub qq: f64,
 }
 
+/// MOPAC `sp_two_electron`: a transition metal's one-centre `(gss, gsp, gpp, gp2, hsp)` in eV,
+/// from its internal exponents. `None` for every element whose values are parameters instead.
+pub fn sp_two_electron(z: u8, zsn: f64, zpn: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    if z > 80 || zsn < 1.0e-4 || zpn < 1.0e-4 || main_group(z) {
+        return None;
+    }
+    let fb = FbTables::new();
+    let n = iii(z);
+    let (es, ep) = (zsn, zpn);
+    let gss = fb.rsc(0, n, es, n, es, n, es, n, es);
+    let gsp = fb.rsc(0, n, es, n, es, n, ep, n, ep);
+    let hsp = fb.rsc(1, n, es, n, ep, n, es, n, ep) / 3.0;
+    let r033 = fb.rsc(0, n, ep, n, ep, n, ep, n, ep);
+    let r233 = fb.rsc(2, n, ep, n, ep, n, ep, n, ep);
+    Some((gss, gsp, r033 + 0.16 * r233, r033 - 0.08 * r233, hsp))
+}
+
 /// Derive the one-center MNDO/d parameters for a single element (MOPAC `inid`
 /// applied to one atom: `aijm` → `inighd` → `ddpo` → main-group override).
 pub fn derive_dshell(input: &DShellInput) -> DShell {

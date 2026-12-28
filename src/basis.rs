@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Minimal valence AO basis: one `s` shell for H/He, an `s`+`p` set (s, px, py, pz)
-//! for every heavier PM7 element. Slater exponents come from the parameters; overlaps
+//! Minimal valence AO basis: one `s` shell for hydrogen, an `s`+`p` set (s, px, py, pz)
+//! for every heavier PM7 element, helium included, and a `d` shell where the parameters have one. Slater exponents come from the parameters; overlaps
 //! are evaluated analytically (see [`crate::overlap`]).
 
 use crate::error::Result;
@@ -28,7 +28,7 @@ pub struct Basis {
     pub aos: Vec<AoInfo>,
     /// First AO index of each atom.
     pub atom_offset: Vec<usize>,
-    /// Number of AOs on each atom (1 or 4).
+    /// Number of AOs on each atom: 0 (Sparkle), 1, 4 or 9.
     pub atom_norb: Vec<usize>,
     pub nao: usize,
 }

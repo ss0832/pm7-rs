@@ -56,8 +56,8 @@ fn reference(
     let mut out = Vec::new();
     for a in 0..n {
         let pa = molecule.atoms[a].position;
-        for b in a..n {
-            let pb = molecule.atoms[b].position;
+        for (b, other) in molecule.atoms.iter().enumerate().skip(a) {
+            let pb = other.position;
             let (_, nearest_t) = cell.minimum_image(pb - pa);
             for &t in &images {
                 if a == b && !positive(t) {

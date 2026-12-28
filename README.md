@@ -1,5 +1,7 @@
 # pm7-rs
 
+**1.0.0 is the final feature set.** No features are added after it. Later versions, if there are any, fix errors.
+
 `pm7-rs` is a Rust implementation of the PM7 semiempirical NDDO method and its PM7-TS,
 PM7-minus, PM7-HH, and Sparkle/PM7 methods, for **molecules and for periodic systems in one, two
 and three dimensions**. It provides RHF/UHF energies, heats of formation, Mulliken charges,
@@ -9,6 +11,12 @@ frequencies, a linear-scaling divide-and-conquer SCF, a CLI, and Python/ASE inte
 The parameter tables are generated from a pinned MOPAC v23.2.5 source tree. The implementation
 uses `faer` for dense eigensolvers and `rayon` for deterministic pair- and coordinate-level
 parallelism. The project is GPL-3.0-or-later.
+
+**Units.** `pm7_rs` in Rust, `pm7_rs.native` in Python and both command lines are in **atomic units** (Bohr,
+Hartree), in and out. A name that ends in a unit (`energy_ev`, `forces_ev_per_angstrom`) is in that unit.
+Structure files and the lengths given beside one on a command line (`--cell`, `--dandc`) are in Å. The ASE
+calculator is in Å and eV. Through 0.2.4 the native Python API took Å and most of the rest was in eV; the
+[changelog](CHANGELOG.md) lists every item that changed, with its factor.
 
 ## Status and physical scope
 
@@ -21,18 +29,20 @@ parallelism. The project is GPL-3.0-or-later.
   and — opt-in — an escape along the unstable direction that keeps whichever solution is lower.
   It removes the classic RHF dissociation failure: stretched H₂ goes from 121.6 kcal/mol above
   two hydrogen atoms to within 0.02 of them. `⟨S²⟩` is reported for every unrestricted solution.
-  **Off by default.**
+  The analysis is off by default; when the gap is small, the default SCF looks for a saddle inside its
+  own spin treatment (RHF or UHF) and goes down from it.
 - Sparkle/PM7 lanthanide sites and PM7-family parameter selection.
 - **Periodic boundary conditions** in 1-D, 2-D and 3-D: Gamma point and Monkhorst-Pack k meshes,
   neutral and charged cells, energy, analytic gradient, analytic stress, analytic zone-centre
   force constants. See [`docs/pbc.md`](docs/pbc.md).
 - **Phonons and perturbation theory at arbitrary wavevector** (an NDDO density-functional
   perturbation theory coupling `k` with `k + q`), for restricted, unrestricted and smeared metallic
-  cells, plus band structures along a k path.
+  cells, the zone centre included, plus band structures along a k path.
 - **Molecular properties**: a uniform external electric field with an exact analytic gradient and
   Hessian, a corrected dipole with its terms reported separately, orbital energies and
   coefficients, IR spectra, and Molden output. See [`docs/properties.md`](docs/properties.md).
-- **Born effective charges, the polarizability, both dielectric tensors and LO–TO splitting**, from
+- **Born effective charges, the polarizability, both dielectric tensors, LO–TO splitting and infrared
+  intensities of crystals**, from
   the same perturbation solver with a homogeneous field taken through the commutator `[H, r]`. The
   electronic `eps^inf` in 3-D and, with an assigned extent, for a chain or a slab; the static
   `eps^0` with the ionic term added.
@@ -55,8 +65,7 @@ ab-initio accuracy outside the model's parameterization domain. Hydrogen-bond to
 perceived from geometry and its derivatives are evaluated at fixed topology, so a topology
 change is a piecewise-smooth boundary. At the singular orientation of a two-center local frame,
 the value remains analytic and a localized symmetric finite-difference fallback supplies that
-pair's derivative. A residual of up to about 0.36 kcal/mol is still known for some
-four-coordinate, highly d-populated transition-metal compounds such as TiF4.
+pair's derivative.
 
 ## Build and test
 
@@ -96,8 +105,8 @@ println!("Delta Hf = {:.6} kcal/mol", result.heat_of_formation_kcal);
 ```
 
 `Pm7Parameters` and `Pm7Options` must select the same method. Coordinates stored in `Molecule`
-are Bohr; XYZ input is read as Angstrom. Energies are eV and gradients are eV/Bohr unless a
-field documents another unit.
+are Bohr; XYZ input is read as Angstrom. Gradients, Hessians, stresses and orbital energies are in
+atomic units; `result.total_ev` is in eV, and `result.total_hartree()` the same in Hartree.
 
 ## CLI
 
@@ -109,7 +118,7 @@ cargo run --release --bin pm7_rs_cli -- frequencies examples/water.xyz --ir
 cargo run --release --bin pm7_rs_cli -- forces examples/methane.xyz
 cargo run --release --bin pm7_rs_cli -- hessian examples/water.xyz
 cargo run --release --bin pm7_rs_cli -- molden examples/water.xyz -o water.molden
-cargo run --release --bin pm7_rs_cli -- energy examples/water.xyz --field 0.5,0,0
+cargo run --release --bin pm7_rs_cli -- energy examples/water.xyz --field 0.01,0,0
 ```
 
 Periodic modes take the cell from an extended-XYZ `Lattice="..."` key — which is what
@@ -126,12 +135,12 @@ cargo run --release --bin pm7_rs_cli -- dielectric bn_sheet.xyz --slab-thickness
 cargo run --release --bin pm7_rs_cli -- energy chain.xyz --cell 3.2,0,0
 cargo run --release --bin pm7_rs_cli -- energy slab.xyz --cell 3.2,0,0,0,0,12,0,3.2,0 --pbc TFT
 cargo run --release --bin pm7_rs_cli -- optimize diamond.xyz --kpoints 2 2 2 --opt-cell
-cargo run --release --bin pm7_rs_cli -- energy big.xyz --dandc 15.0
+cargo run --release --bin pm7_rs_cli -- energy big.xyz --dandc 8.0
 ```
 
 `--opt-cell` relaxes the lattice as well as the atoms, driven by the analytic stress. Without it a
 periodic `optimize` reports success with whatever stress the fixed cell implies — diamond at
-`a = 3.75 Å` comes back converged after one iteration with −29.6 GPa standing.
+`a = 3.75 Å` comes back converged without a step, with −29.6 GPa standing.
 
 `--pbc` takes any per-axis pattern; the lattice vectors are reordered so the periodic ones lead,
 and `--kpoints`, `--supercell` and fractional `--qpoints` move with them.
@@ -169,19 +178,22 @@ pm7-rs phonons diamond.xyz --supercell 2 2 2 --qpoints 0,0,0 0.5,0,0
 
 `python -m pm7_rs` is the same entry point, and works even when the scripts directory is not on
 `PATH`.
-The native Python API accepts Angstrom coordinates and exposes both atomic-unit and eV/Angstrom
-results:
+The native Python API takes coordinates in Bohr. Results are in atomic units, with those in eV and Å
+beside them, and matrices are NumPy arrays:
 
 ```python
+import numpy as np
 from pm7_rs import native
+from pm7_rs.constants import ANGSTROM_TO_BOHR
 
 numbers = [8, 1, 1]
-positions = [[0.0, 0.0, 0.0], [0.9584, 0.0, 0.0], [-0.24, 0.9278, 0.0]]
+angstrom = np.array([[0.0, 0.0, 0.0], [0.9584, 0.0, 0.0], [-0.24, 0.9278, 0.0]])
+positions = angstrom * ANGSTROM_TO_BOHR
 
 point = native.single_point(numbers, positions, method="pm7")
 force = native.forces(numbers, positions, method="pm7")
 print(point["heat_of_formation_kcal"])
-print(force["forces_ev_per_angstrom"])
+print(force["forces_hartree_per_bohr"])   # and force["forces_ev_per_angstrom"]
 ```
 
 The ASE calculator follows ASE's eV/Angstrom conventions. Force evaluations reuse the energy
@@ -222,8 +234,7 @@ are never cut, and `None` is the exact default.
 ## MOPAC validation
 
 Fixed-geometry results compared with the official MOPAC v23.2.5 executable. The oracle scripts in
-`tools/oracle/` regenerate these against a real MOPAC install and currently report a difference of
-`0.0000` kcal/mol on every molecule they cover:
+`tools/oracle/` regenerate these against a real MOPAC install:
 
 | System | pm7-rs (kcal/mol) | MOPAC (kcal/mol) |
 |---|---:|---:|
@@ -232,16 +243,18 @@ Fixed-geometry results compared with the official MOPAC v23.2.5 executable. The 
 | H2S | -3.05174959 | -3.05175 |
 | CH3 doublet | 28.46324808 | 28.46325 |
 
-The regression suite also covers PM7 methods, d-shell species, Sparkle/PM7 fluorides,
-hydrogen-bond corrections, SCF-basin selection, all supported element pairs, and gradient/Hessian
-finite-difference checks.
+The regression suite also covers every PM7 method, d-shell species, Sparkle/PM7 halides, hydrogen-bond
+corrections, SCF-basin selection, all supported element pairs, and gradient/Hessian finite-difference
+checks.
 
-`tools/oracle/baseline.py` carries **176** cases covering **all 73 elements PM7 is parameterized
+`tools/oracle/baseline.py` carries **174** cases covering **all 71 elements PM7 is parameterized
 for** — a contract enforced by reading `src/data/pm7_elements.csv`, not a comment — across five
 multiplicities, charges −2 to +2 and sixteen organometallics. It compares the heat of formation,
 every Mulliken charge, both frontier channels, the dipole and `⟨S²⟩`, at MOPAC's printed precision:
-1057 of 1086 comparisons pass, and [`docs/fidelity.md`](docs/fidelity.md) accounts for each of the
-29 that do not, case by case.
+1084 of 1085 comparisons pass, and [`docs/fidelity.md`](docs/fidelity.md) accounts for the one
+that does not. PM7-TS, PM7-minus, PM7-HH and Sparkle/PM7 were compared on the same structures, and on
+the structures displaced at random by 0.03 Å. [`docs/testing.md`](docs/testing.md) lists what is tested and where each
+expected value comes from.
 
 ## References
 

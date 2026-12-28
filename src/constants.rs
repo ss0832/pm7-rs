@@ -2,13 +2,15 @@
 
 //! Physical constants and unit conversions.
 //!
-//! Units policy: the semiempirical block is computed in **eV with distances in Bohr**.
+//! Units policy: the crate's **public API is in Hartree atomic units**, except where the name of an
+//! item says otherwise (`total_ev`, `frequencies_cm`, `volts_per_angstrom`). Underneath, the
+//! semiempirical block is computed in **eV with distances in Bohr**, as MOPAC does it, and the
+//! low-level building blocks (Hamiltonian, Fock matrix, integrals, core repulsion, lattice sums)
+//! keep eV; `docs/rust-api.md` lists which is which.
 //! MOPAC v23.2.5 (our oracle) uses the **2018 CODATA** fundamental constants by default
 //! (the legacy MOPAC7 values apply only under the `OLDFPC` keyword), so we adopt the same
 //! CODATA values here to reproduce MOPAC bit-for-bit: `ev = 27.211386245988`,
-//! `a0 = 0.529177210903 Å`, `1 eV = 23.060547830619029 kcal/mol`. The native API then
-//! reports energies in Hartree (= eV / `PM7_EV`) and coordinates in Bohr; the ASE layer
-//! reports eV / Å (PM7 energies are natively in eV, so that boundary is exact).
+//! `a0 = 0.529177210903 Å`, `1 eV = 23.060547830619029 kcal/mol`.
 
 /// eV per Hartree (2018 CODATA, MOPAC v23.2.5 `fpcref(1,4)`).
 pub const PM7_EV: f64 = 27.211_386_245_988;
@@ -26,9 +28,21 @@ pub const BOHR_TO_ANGSTROM: f64 = PM7_A0;
 pub const EV_TO_KCAL: f64 = 23.060_547_830_619_03;
 pub const KCAL_TO_EV: f64 = 1.0 / EV_TO_KCAL;
 
-/// Force conversion for the ASE boundary: Hartree/Bohr → eV/Å. (PM7 forces are natively
-/// eV/Å; this is only used if a caller works from atomic-unit gradients.)
+/// Hartree/Bohr → eV/Å, for a gradient or a force. Also the atomic unit of electric field in V/Å.
 pub const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = HARTREE_TO_EV / BOHR_TO_ANGSTROM;
+
+/// Hartree/Bohr² → eV/Å², for a Hessian or a force constant.
+pub const HARTREE_PER_BOHR2_TO_EV_PER_ANGSTROM2: f64 =
+    HARTREE_TO_EV / (BOHR_TO_ANGSTROM * BOHR_TO_ANGSTROM);
+
+/// Electron masses in one unified atomic mass unit (2018 CODATA). Atomic masses are in amu
+/// throughout; this takes them to the atomic unit of mass.
+pub const AMU_TO_ELECTRON_MASS: f64 = 1_822.888_486_209;
+
+/// An eigenvalue `ω²` of a mass-weighted Hessian, from atomic units (Hartree/(Bohr²·mₑ), so that `ω`
+/// is an energy in Hartree) to eV/(Å²·amu).
+pub const MASS_WEIGHTED_AU_TO_EV_PER_ANGSTROM2_AMU: f64 =
+    HARTREE_PER_BOHR2_TO_EV_PER_ANGSTROM2 * AMU_TO_ELECTRON_MASS;
 
 /// Atomic-unit dipole (e·a0) to Debye.
 pub const AU_DIPOLE_TO_DEBYE: f64 = 2.541_746_473;
@@ -57,6 +71,9 @@ pub const IR_DEBYE_ANG2_PER_AMU_TO_KM_PER_MOL: f64 = 42.256_1;
 /// Two routes to one number: a test asserts they agree, so a slip in either cannot pass silently.
 pub const IR_E2_PER_AMU_TO_KM_PER_MOL: f64 =
     IR_DEBYE_ANG2_PER_AMU_TO_KM_PER_MOL * E_IN_DEBYE_PER_ANGSTROM * E_IN_DEBYE_PER_ANGSTROM;
+
+/// `|∂mu/∂Q|²` in atomic units (e²/mₑ) to km/mol.
+pub const IR_AU_TO_KM_PER_MOL: f64 = IR_E2_PER_AMU_TO_KM_PER_MOL * AMU_TO_ELECTRON_MASS;
 
 /// Cordero/Pyykkö-style covalent radii (Å), used only for geometric bond perception
 /// in geometry utilities — generic element data, not PM7 model parameters.

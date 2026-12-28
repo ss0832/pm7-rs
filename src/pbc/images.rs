@@ -233,6 +233,27 @@ impl PairList {
     const BINNING_THRESHOLD: usize = 32;
 
     fn periodic(molecule: &Molecule, cell: &Cell, cutoff: f64) -> Self {
+        // The image search assumes that no two atoms are more than a cell apart. Coordinates that
+        // were never wrapped (an MD trajectory, an atom shifted by a lattice vector) break that,
+        // so enumerate the equivalent wrapped geometry and restate the translations afterwards:
+        // `R_b + T − R_a` is the same displacement either way.
+        if let Some(offsets) = home_offsets(molecule, cell) {
+            let mut wrapped = molecule.clone();
+            for (atom, n) in wrapped.atoms.iter_mut().zip(&offsets) {
+                atom.position -= cell.translation(*n);
+            }
+            let mut list = Self::periodic(&wrapped, cell, cutoff);
+            for p in &mut list.pairs {
+                for k in 0..3 {
+                    p.t[k] += offsets[p.a][k] - offsets[p.b][k];
+                }
+                // From the caller's own coordinates, so that `d` and `t` agree to the last bit.
+                p.d = molecule.atoms[p.b].position + cell.translation(p.t)
+                    - molecule.atoms[p.a].position;
+                p.r = p.d.norm();
+            }
+            return list;
+        }
         if molecule.atoms.len() < Self::BINNING_THRESHOLD {
             Self::periodic_by_scan(molecule, cell, cutoff)
         } else {
@@ -424,6 +445,45 @@ impl PairList {
     }
 }
 
+/// The lattice translation each atom sits in, when the atoms are spread over more than one cell
+/// along some periodic direction; `None` when they already lie within a cell of one another.
+pub(crate) fn home_offsets(molecule: &Molecule, cell: &Cell) -> Option<Vec<[i32; 3]>> {
+    let dim = cell.vectors().len();
+    let fractional: Vec<[f64; 3]> = molecule
+        .atoms
+        .iter()
+        .map(|a| {
+            let f = cell.to_fractional(a.position);
+            [f.x, f.y, f.z]
+        })
+        .collect();
+    let spread = |k: usize| {
+        let (lo, hi) = fractional
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), f| {
+                (lo.min(f[k]), hi.max(f[k]))
+            });
+        hi - lo
+    };
+    // A hair over one: atoms at fractional 0 and 1 are still covered by the search margin, and
+    // the wrapped geometry (spread below one) must not come back here.
+    if (0..dim).all(|k| spread(k) <= 1.0 + 1.0e-9) {
+        return None;
+    }
+    Some(
+        fractional
+            .iter()
+            .map(|f| {
+                let mut n = [0i32; 3];
+                for (slot, value) in n.iter_mut().zip(f).take(dim) {
+                    *slot = value.floor() as i32;
+                }
+                n
+            })
+            .collect(),
+    )
+}
+
 /// Whether `t` is in the "positive" half of translation space, used to keep exactly one of each
 /// `±T` pair for self-images. Lexicographic sign: the first non-zero component decides.
 #[inline]
@@ -441,7 +501,7 @@ fn is_positive_translation(t: [i32; 3]) -> bool {
 
 /// Longest diagonal of the (completed) cell: the largest possible separation of two atoms that
 /// both sit inside it.
-fn cell_diameter(cell: &Cell) -> f64 {
+pub(crate) fn cell_diameter(cell: &Cell) -> f64 {
     let v = cell.vectors();
     let mut worst = 0.0_f64;
     // Every ± combination of the periodic vectors; 2^dim corners, at most 8.

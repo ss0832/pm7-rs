@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! MOPAC's solid-state distance truncation (`trunk` / `derp`), used only by
-//! [`crate::pbc::PbcMode::MopacCluster`].
+//! MOPAC's solid-state distance truncation (`trunk` / `derp`). It belongs to
+//! [`crate::pbc::PbcMode::MopacCluster`], which is not implemented, so no calculation uses it.
 //!
 //! MOPAC does not Ewald-sum. Its periodic Coulomb sum is a truncated real-space image sum, made
 //! convergent by **compressing distances**: beyond `clower` the effective distance grows more

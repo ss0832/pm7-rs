@@ -19,7 +19,6 @@
 //! [`DipoleTerms`] — is a mistake MOPAC itself makes.
 
 use crate::basis::Basis;
-use crate::constants::AU_DIPOLE_TO_DEBYE;
 use crate::data_tables::MASS;
 use crate::error::Result;
 use crate::linalg::Matrix;
@@ -90,7 +89,7 @@ pub enum DipoleOrigin {
     CentreOfCharge,
 }
 
-/// A dipole moment split into the terms it is made of, in **Debye**.
+/// A dipole moment split into the terms it is made of, in **e·Bohr**.
 ///
 /// Mirrors MOPAC's `POINT-CHG. / HYBRID / SUM` print, with the hybrid split further so the p–d
 /// term — the one that distinguishes [`DipoleTerms::Full`] from [`DipoleTerms::FieldConjugate`] —
@@ -264,7 +263,23 @@ pub fn dipole_operator(
     Ok(d)
 }
 
-/// The dipole moment, split into its terms, in Debye.
+/// An orthonormal basis of the space the vectors span. The vectors of a lattice are independent.
+fn orthonormal(vectors: &[Vec3]) -> Vec<Vec3> {
+    let mut basis: Vec<Vec3> = Vec::with_capacity(3);
+    for v in vectors {
+        let mut u = *v;
+        // Twice, for skewed vectors.
+        for _ in 0..2 {
+            for b in &basis {
+                u -= *b * u.dot(*b);
+            }
+        }
+        basis.push(u / u.norm());
+    }
+    basis
+}
+
+/// The dipole moment, split into its terms, in e·Bohr.
 ///
 /// `charges` are the Mulliken net charges `Z_A − P_AA` the caller has already formed.
 ///
@@ -276,7 +291,7 @@ pub fn dipole_operator(
 /// the dipole per cell is perfectly well defined, and it is exactly what the transverse Born
 /// charges and the finite-field cross-checks measure. Zeroing all three components treated a 1-D
 /// chain like a crystal and threw away a real number; zeroing none of them would report a
-/// meaningless one. The mask is per axis for that reason.
+/// meaningless one. The part along the lattice is what is left out, whichever way the lattice is turned.
 ///
 /// The hybrid terms are one-centre and need no such care.
 pub fn breakdown(
@@ -294,19 +309,12 @@ pub fn breakdown(
         dipole_origin(molecule, params, charges, origin_choice)?
     };
 
-    // Which Cartesian axes a lattice vector reaches along. `false` everywhere for a molecule.
-    let mut constrained = [false; 3];
-    if periodic {
-        if let Some(cell) = molecule.cell {
-            for lattice in cell.vectors() {
-                for (axis, flag) in constrained.iter_mut().enumerate() {
-                    if lattice.get(axis).abs() > 1.0e-12 {
-                        *flag = true;
-                    }
-                }
-            }
-        }
-    }
+    // An orthonormal basis of the directions along the lattice. Empty for a molecule.
+    let along: Vec<Vec3> = molecule
+        .cell
+        .filter(|_| periodic)
+        .map(|cell| orthonormal(cell.vectors()))
+        .unwrap_or_default();
 
     let mut out = DipoleBreakdown {
         origin,
@@ -314,9 +322,11 @@ pub fn breakdown(
     };
 
     for (ia, atom) in molecule.atoms.iter().enumerate() {
-        let c = (atom.position - origin) * charges[ia];
-        let keep = |axis: usize, value: f64| if constrained[axis] { 0.0 } else { value };
-        out.point_charge += Vec3::new(keep(0, c.x), keep(1, c.y), keep(2, c.z));
+        let mut c = (atom.position - origin) * charges[ia];
+        for u in &along {
+            c -= *u * c.dot(*u);
+        }
+        out.point_charge += c;
         let elem = params.element(atom.z)?;
         let off = basis.atom_offset[ia];
 
@@ -341,9 +351,6 @@ pub fn breakdown(
     }
 
     // e·Bohr → Debye, componentwise, after the sums so the conversion is applied once.
-    out.point_charge = out.point_charge * AU_DIPOLE_TO_DEBYE;
-    out.sp_hybrid = out.sp_hybrid * AU_DIPOLE_TO_DEBYE;
-    out.pd_hybrid = out.pd_hybrid * AU_DIPOLE_TO_DEBYE;
     Ok(out)
 }
 
@@ -420,7 +427,7 @@ mod tests {
                         params.element(atom.z).unwrap().core_charge * atom.position.get(axis);
                 }
                 let electronic = result.density.frobenius_dot(&d[axis]);
-                let via_operator = (nuclear + electronic) * AU_DIPOLE_TO_DEBYE;
+                let via_operator = nuclear + electronic;
                 assert!(
                     (via_operator - parts.total().get(axis)).abs() < 1.0e-10,
                     "axis {axis}: operator {via_operator} vs closed form {}",

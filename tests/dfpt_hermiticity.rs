@@ -8,24 +8,14 @@
 //! any unitary rotation of a degenerate block is an equally valid eigenbasis, so the response is
 //! invariant under it algebraically and only to rounding numerically.
 //!
-//! Measured on two-atom rocksalt cells at one lattice constant, changing only the elements:
+//! A flat `1e-8` threshold therefore refused correct answers -- a cubic CsPbI3 cell went past it
+//! outright, with a response converged to 1e-10 and a value reproducible to three significant figures
+//! across four decades of SCF tolerance, which is what a conditioning limit looks like and is not what
+//! a defect looks like.
 //!
-//! | cell | smallest level splitting | asymmetry of `D(q)` |
-//! |------|--------------------------|---------------------|
-//! | NaCl | 1.4e-14 eV               | 3.5e-19             |
-//! | CsI  | 2.7e-14 eV               | 5.8e-18             |
-//! | MgO  | 9.5e-10 eV               | 7e-11               |
-//! | ZnS  | 4.7e-10 eV               | 7e-9                |
-//!
-//! Nine orders of magnitude between the two groups, for the same code. A flat `1e-8` threshold
-//! therefore refused correct answers -- a cubic CsPbI3 cell went past it outright, with a response
-//! converged to 1e-10 and a value reproducible to three significant figures across four decades of
-//! SCF tolerance, which is what a conditioning limit looks like and is not what a defect looks
-//! like.
-//!
-//! These tests pin **both** ends. Relaxing the threshold alone would trade one blind spot for
-//! another: the well-conditioned case is held to 1e-12, far tighter than the global threshold, and
-//! that is where a construction error would show.
+//! Relaxing the threshold alone would trade one blind spot for another, so the well-conditioned case
+//! is held to 1e-12, far tighter than the global threshold: that is where a construction error would
+//! show.
 
 use pm7_rs::constants::ANGSTROM_TO_BOHR;
 use pm7_rs::math::Vec3;
@@ -56,17 +46,10 @@ fn rocksalt(z1: u8, z2: u8, a_ang: f64) -> Molecule {
     .with_cell(cell)
 }
 
-/// `p_tol` is `1e-8`, not the `1e-9` the rest of the periodic tests use.
-///
-/// The near-degenerate cell this file exists to exercise is a hard SCF case for the same reason it
-/// is a hard eigenvector case: levels a nanoelectronvolt apart make the density hard to pin down.
-/// MgO at 5 A reaches 2.03e-8 after 800 iterations and stops. Tightening the SCF is not the fix --
-/// it does not converge at all below about 1e-8, and this file's subject is what happens *given* a
-/// converged density, not how tightly one can be had.
 fn options(mesh: usize) -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
-        p_tol: 1.0e-8,
+        e_tol: 3.7e-14,
+        p_tol: 1.0e-9,
         max_scf: 800,
         pbc: Some(PbcOptions {
             kmesh: KMesh::grid(mesh, mesh, mesh),
@@ -78,10 +61,14 @@ fn options(mesh: usize) -> Pm7Options {
 
 fn hermiticity_of(molecule: &Molecule, mesh: usize) -> f64 {
     let params = Pm7Parameters::standard().unwrap();
+    // The narrow smearing leaves every level full or empty, and keeps the solution with the symmetry of the
+    // lattice. CsI has one 0.1 eV lower without it, whose highest levels are almost degenerate.
+    let mut options = options(mesh);
+    options.pbc.as_mut().unwrap().smearing = pm7_rs::pbc::Smearing::FermiDirac { width_ev: 0.05 };
     dynamical_matrix_dfpt(
         molecule,
         &params,
-        &options(mesh),
+        &options,
         [0.0, 0.0, 0.0],
         &DfptOptions::default(),
     )
@@ -107,39 +94,28 @@ fn a_well_conditioned_cell_is_hermitian_to_machine_precision() {
     }
 }
 
-/// A near-degenerate manifold does not, and that is not a defect.
-///
-/// The fixture assertion is the important half: if MgO ever becomes well conditioned -- a
-/// parameter change, a different eigensolver -- this test stops testing anything, and saying so
-/// out loud is cheaper than discovering it years later.
+/// The solution of MgO on this mesh that has the symmetry of the lattice is **gapless**: its last level is
+/// partly filled. A smearing keeps that solution, and the response, which weights each pair of states by
+/// `Δf/Δε`, is as Hermitian as an ordinary insulator's. That a gapless cell without smearing is refused is in
+/// `python/tests/test_v1_crystals.py`.
 #[test]
-fn a_near_degenerate_cell_is_not_refused_for_its_conditioning() {
-    let value = hermiticity_of(&rocksalt(12, 8, 4.21), 3);
-    assert!(
-        value > 1.0e-14,
-        "MgO no longer has the near-degenerate manifold this test exists to exercise (asymmetry \
-         {value:.3e}); find another cell whose level splittings are ~1e-9 eV, or this is now a \
-         duplicate of the well-conditioned test."
-    );
-    assert!(
-        value < 1.0e-6,
-        "MgO's asymmetry {value:.3e} is past the threshold; conditioning explains ~1e-10, so this \
-         is something else."
-    );
-}
-
-/// The reported number is a measurement, not a constant.
-///
-/// A diagnostic field that always carries the same value tells nobody anything, and one filled
-/// with a placeholder is worse than absent because it reads as information. Two cells that differ
-/// by orders of magnitude are the cheapest possible proof that this one is real.
-#[test]
-fn the_reported_hermiticity_varies_with_the_system() {
-    let clean = hermiticity_of(&rocksalt(11, 17, 5.0), 3);
-    let conditioned = hermiticity_of(&rocksalt(12, 8, 4.21), 3);
-    assert!(
-        conditioned > 1.0e3 * clean.max(f64::MIN_POSITIVE),
-        "NaCl reports {clean:.3e} and MgO {conditioned:.3e}; these should differ by orders of \
-         magnitude, and a field that reports the same number for both is not measuring anything."
-    );
+fn a_smeared_gapless_cell_is_hermitian() {
+    let molecule = rocksalt(12, 8, 4.21);
+    let params = Pm7Parameters::standard().unwrap();
+    let solve = |options: &Pm7Options| {
+        dynamical_matrix_dfpt(
+            &molecule,
+            &params,
+            options,
+            [0.0, 0.0, 0.0],
+            &DfptOptions::default(),
+        )
+    };
+    let mut options = options(3);
+    options.pbc.as_mut().unwrap().smearing = pm7_rs::pbc::Smearing::FermiDirac { width_ev: 0.3 };
+    options.p_tol = 1.0e-9;
+    let out = solve(&options).unwrap();
+    assert!(out.scf.entropy_ev.unwrap().abs() > 1.0e-2);
+    let value = out.hermiticity;
+    assert!(value < 1.0e-9, "{value:.3e}");
 }

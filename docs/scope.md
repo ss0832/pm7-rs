@@ -6,8 +6,10 @@ v23.2.5 executable.
 
 ## What is implemented
 
-- **Elements** — the full minimal-valence s/p/d MNDO/d kernel: 1 AO (s), 4 AOs (s,p), 9 AOs
-  (s,p,d), and 0 AOs for Sparkle lanthanide sites (Z 58–70, treated as +3 point cores).
+- **Elements** — the 71 that PM7 parameterizes, with the full minimal-valence s/p/d MNDO/d kernel: 1 AO (s), 4 AOs (s,p), 9 AOs
+  (s,p,d), and 0 AOs for Sparkle lanthanide sites (Z 57–71, treated as +3 point cores).
+  MOPAC takes the lanthanides from Ce to Yb as sparkles under the keyword `PM7` alone; here the method has to be
+  `Pm7Sparkle`.
 - **Methods** — `Pm7`, `Pm7Ts`, `Pm7Minus` (corrections off), `Pm7Hh`, and `Pm7Sparkle`, selected
   through the `method` field/keyword on every API surface.
 - **SCF** — RHF and UHF, with the spin treatment selectable independently of the multiplicity via
@@ -30,7 +32,7 @@ v23.2.5 executable.
 - **Perturbation theory at arbitrary `q`** — `dynamical_matrix_dfpt` solves the linear response
   directly at each wavevector, coupling `k` with `k + q` through a complex CPHF, with no supercell
   and no commensurability condition, for **restricted and unrestricted** cells and for **smeared
-  metals**. The unrestricted path carries a band set and a response density per spin: Coulomb
+  metals**, the shift of the Fermi level at the zone centre included. The unrestricted path carries a band set and a response density per spin: Coulomb
   couples each channel to the total density, exchange only to its own. Validated against the
   zone-centre analytic Hessian, against the numerical Hessian on multi-point meshes, and against a
   commensurate supercell. A response that fails to converge is an error, not a flag — it is a
@@ -50,7 +52,7 @@ v23.2.5 executable.
   [divide_and_conquer.md](divide_and_conquer.md).
 - **Derivatives** — forward-mode AD gradients and AD/CPHF(UCPHF) Hessians for both RHF and UHF,
   harmonic vibrational analysis, and L-BFGS geometry optimization. The CPHF is solved by
-  preconditioned conjugate gradient, with the damped DIIS fixed point as the fallback for an
+  preconditioned conjugate gradient, for both spins at once in an open shell, with the damped DIIS fixed point as the fallback for an
   orbital Hessian that is not positive definite; a response that does not converge is an **error**,
   not a silently returned last iterate.
 - **SCF stability analysis** — Seeger–Pople, on the same orbital Hessian the CPHF already applies:
@@ -58,9 +60,17 @@ v23.2.5 executable.
   a restricted solution, the internal channel for an unrestricted one, and — with
   `stability="follow"` — a rotation along the unstable eigenvector and a re-converged SCF, keeping
   whichever solution is lower. Reachable as its own call (`scf_stability`, `stability::check`), as
-  an option on every entry point, and every `n`-th step of the built-in optimizer
-  (`stability_every`). **Off by default.** See the limitation note below for the channel it omits.
-- **External electric field** — MOPAC's `FIELD=(x,y,z)` operator in volts/Ångström, with the
+  an option on every entry point, and every `n`-th and the last step of the built-in optimizer
+  (`stability_every`). **Off by default**; molecules only. The default SCF does one thing of its own:
+  for every molecule of up to 36 orbitals, every unrestricted solution and every frontier gap below
+  10 eV, it checks the channel that keeps the spin treatment, and goes down from a saddle there. That
+  is a search and no proof: of 641 random clusters with transition metals one stayed on a saddle. In the other direction,
+  a degenerate minimum can be called a saddle by the analysis, with a curvature of some −5e-5 eV that is rounding: one of
+  712 random clusters. The energy is right, and `scf_tolerance=1e-9` takes the warning away. And a minimum
+  need not be the lowest one. A molecule in a box, more than 5 Å from its images, counts as one at the Γ
+  point. A crystal is left on the solution the iteration finds, since the way down from a saddle there
+  gives up the symmetry of the lattice. See the limitation note below for the channel the analysis omits.
+- **External electric field** — MOPAC's `FIELD=(x,y,z)` operator, in atomic units, with the
   energy, an exact closed-form analytic gradient (`∂E/∂R_A = q_A f`), and an analytic Hessian
   through the CPHF. Molecules, and any **non-periodic** direction of a periodic cell; a component
   along a periodic direction is refused, because the potential `−f·r` is unbounded there — that
@@ -70,6 +80,7 @@ v23.2.5 executable.
   channels, and the frontier gap. See [theory.md](theory.md) for the sign and operator conventions,
   which are load-bearing and not all obvious.
 - **Field response of a cell** — Born effective charges, the polarizability `α = ∂μ/∂f`, the
+  infrared intensities of a crystal's zone-centre modes, the
   clamped-ion `ε^∞` (3-D) and `dielectric_with_extent` for a chain or a slab, the static
   `static_dielectric_tensor` (`ε⁰ = ε^∞ +` the ionic term), the LO–TO non-analytic term, and
   `dielectric_origin_sensitivity`, which measures the approximation the position operator rests on
@@ -77,9 +88,8 @@ v23.2.5 executable.
 - **Polarization and a finite field along a periodic direction** — `berry_polarization` gives the
   King-Smith–Vanderbilt polarization modulo its quantum, and `run_finite_field` converges a cell in
   a finite field applied *along* a lattice vector by minimizing the Nunes–Gonze electric enthalpy
-  `E − Ω 𝓔·P`. Both are 3-D, closed-shell, and exist as **independent checks**: the Berry route
-  shares only the Hamiltonian and the basis with the CPHF Born charges, and the finite field agrees
-  with the CPHF polarizability to a ratio of 1.0063 on formalisms that share only the SCF.
+  `E − Ω 𝓔·P`. Both are 3-D and closed-shell, and exist as **independent checks** on the Born charges
+  and the polarizability.
 - **Band structures** — `band_structure` diagonalizes the converged Fock along a k path, reachable
   from ASE as `PM7.get_band_structure`.
 - **Interfaces** — Rust library, a `pm7_rs_cli` command-line tool, Python native bindings
@@ -89,18 +99,6 @@ v23.2.5 executable.
   `stress`, `optimize`, `frequencies`, `hessian`, `phonons`, `dfpt`, `born`, `bands`, `orbitals`,
   `molden`, `dielectric` — and the same flags, both enumerated by tests to keep it that way.
 
-  The matrix's `pytest -m matrix` and `--ignored` tiers are the ones that earn their keep: between
-  them they found the divide-and-conquer OOM abort, `born`/`dfpt` crashing on a molecule instead of
-  refusing, and `charges --dandc` ending in a `KeyError` after printing a good energy. All three
-  are the same shape — a crash where a refusal belongs — and none was reachable from the default
-  tier.
-
-  Mode parity was tested from 0.2.1; **flag** parity was not, and had drifted in seven places by
-  0.2.2. Four of them (`--scf-tolerance`, `--max-scf`, `--no-diis`, `--exchange-cutoff`) were
-  Rust-CLI-only, and since the wheel ships no Rust binary they were unreachable to anyone who
-  installed with `pip` — precisely the four knobs someone reaches for when an SCF will not
-  converge. Closed in 0.2.3, along with a `--output` that the Rust CLI's own per-mode flag table
-  and usage text both advertised with no parse arm behind either.
 
 ## Boundaries and known limitations
 
@@ -113,64 +111,14 @@ approximated.
   at Γ the density matrix does not decay with distance, so the long-range exchange is over-counted.
   For a two-atom diamond cell it costs 29 eV/atom. Use a k mesh, or a large enough supercell.
 - **The analytic Hessian is the zone centre.** For a closed shell at Γ it is the periodic analytic
-  Hessian; on a k mesh **or for an open shell** it delegates to `dynamical_matrix_dfpt` at `q = 0`,
-  which is the same calculation reached the way the `k ↔ k + q` coupling requires. The open-shell
-  arm is why the delegation covers a Γ mesh too: `analytic_hessian_periodic` has no unrestricted
-  CPHF at all and refuses, while the perturbation solver has carried a band set per spin since the
-  UHF field response landed, so at `q = 0` it produces exactly the matrix that refusal was standing
-  in front of. An open-shell CH₂ chain returns a `9×9` symmetric to `0.00e+00`. A second UCPHF
-  written to reach the same number would be two implementations to keep in step. Other wavevectors
-  come from `dynamical_matrix_dfpt` or from a supercell at Γ, which stays exact at every
-  commensurate `q`.
-
-  The k-mesh route is **much more expensive** than the Γ one: it is `3N` linear-response solves over
-  the unfolded mesh rather than one CPHF at a single point. Through 0.2.2 it also ran the ground
-  state **twice** — once for the result's `scf` field and once inside the response. It no longer
-  does: `DfptResult` carries the ground state it converged, and the k-mesh arm takes that instead of
-  running its own. The arm is chosen from the mesh alone, which is what made the first SCF
-  removable; the Γ-plus-open-shell arm still runs one of its own, because `KMesh::Gamma` does not
-  build the translation-resolved Hamiltonian the response needs and the solver converges a
-  different object.
-
-  Through v0.2.1 a k mesh was refused here and the vibrational group was worse than that: the
-  `vibrations` entry point took no periodic keywords at all, so `PM7(...).get_frequencies()` on a
-  periodic cell returned the frequencies of its atoms **as an isolated molecule**, silently. Fixed
-  in 0.2.2, with infrared refused for a periodic cell rather than answered molecularly.
-- **The k-point gradient and stress no longer cost more than the energy.** Through v0.2.1 they went
-  as roughly the square of the mesh size where the SCF goes as the first power, because the
-  long-range exchange derivative needed one shifted Ewald sum per Born–von Kármán residue class. In
-  0.2.2 every class's reciprocal sum is done in one pass over `G`, using a structure factor over
-  lattice translations; the measured exponent in the class count fell from 2.05 to 0.65, and a
-  7×7×7 stress from 2.81 s to 0.018 s. The fold is **3-D only** — in one and two dimensions the
-  class count is too small for the square to matter, and those keep the per-class loop.
-  [performance.md](performance.md) has the numbers and the reasoning.
-- **A coarse mesh can break a degeneracy the symmetry requires**, and that is the mesh rather than
-  the solver. Along `[1,0,0]` in diamond the two transverse acoustic branches are degenerate; at
-  `q = (0.25, 0, 0)` on a 2×2×2 mesh DFPT splits them by 0.098 cm⁻¹ (`377.2476` against
-  `377.3460`). Refining closes it exactly — 0.0000 at 3×3×3, 4×4×4 and 5×5×5 — while tightening
-  `dfpt_tolerance` from `1e-8` to `1e-12` or `scf_tolerance` from `1e-7` to `1e-11` moves it not at
-  all. The 2×2×2 mesh does not offer `k` and `k + q` sets related by the symmetry the degeneracy
-  rests on; it is also the mesh that puts the frequency 22 cm⁻¹ below the converged value.
-- **A coarse mesh can also make an acoustic branch imaginary away from the high-symmetry points**,
-  which is the same limitation wearing a much more alarming costume: an imaginary frequency reads as
-  a structural instability, and a soft-mode hunt is an expensive thing to start for no reason.
-  `dfpt` needs no supercell, and it is easy to carry that over to the k mesh, which it does *not*
-  free you from — the response couples `k` with `k + q`, so the ground-state sampling still decides
-  which wavevectors are resolved. Measured on Zn(CN)₂ at the relaxed cubic cell, taking the softest
-  wavevector on the Γ–X–M–Γ–R–X path: **−72.64 cm⁻¹ at 2×2×2, −37.44 at 3×3×3, −22.55 at 4×4×4** —
-  halving with each refinement and on its way to zero, while Γ stays at −0.00 (the acoustic sum
-  rule holds it there) and every zone point stays stable. The distinguishing test is that trend
-  plus where the softness sits: a genuine soft mode is usually softest *at* a zone point, because
-  that is where it would give an ordered lower-symmetry structure, and it does not shrink when the
-  ground state is sampled more finely. `dfpt` already warns when `q` is finer than half the mesh
-  step; that catches the small-`q` half of this and not the rest.
-- **A small frontier gap makes the supercell CPHF slow, and the budget for it is now a knob.**
-  Through 0.2.2 it was a private constant of 100 that no interface could raise, so a cell whose
-  orbital Hessian is ill-conditioned failed `phonons` outright and the refusal could only suggest a
-  different mode. `--cphf-max-iterations` / `cphf_max_iterations` / `Pm7Options` set it from 0.2.3.
+  Hessian; on a k mesh, with smearing or for an open shell it is `dynamical_matrix_dfpt` at `q = 0`,
+  which costs `3N` linear-response solves over the unfolded mesh. Other wavevectors come from
+  `dynamical_matrix_dfpt`, or from a supercell, which is exact at every commensurate `q`.
+- **A small frontier gap makes the supercell CPHF slow.** `--cphf-max-iterations` /
+  `cphf_max_iterations` / `Pm7Options` set the budget, 400 by default.
 
   Measured on cubic SrTiO₃, whose PM7 gap is 0.28 eV, at `phonons --supercell 2 2 2`: residual
-  `6e-9` at the default 100, `9e-7` at 200, `1e-7` at 400, `2e-9` at 800, and **converged at
+  `6e-9` at 100, `9e-7` at 200, `1e-7` at 400, `2e-9` at 800, and **converged at
   1600** — 144 s, fifteen modes, the lowest at −289.0 cm⁻¹, which is the instability the
   ten-crystal audit finds for this cell by its own route. Two things are worth reading off that
   sequence. The budget genuinely was the binding constraint. And the residual is **not monotone in
@@ -184,11 +132,15 @@ approximated.
   samples it at Γ, so the two spectra differ (−412.1 to 448.8 against −289.0 to 512.5) for the
   ordinary reason that they are different calculations. Tightening `--scf-tolerance` also improves
   the conditioning, and on its own was not sufficient here.
-- **Charged cells depend on the background convention.** The neutralizing jellium is reported
-  separately (`background_ev`) because the absolute energy is convention-dependent; the
+- **Charged cells depend on the background convention.** The absolute energy includes the
+  neutralizing jellium, and `background_ev` is only one term of its Ewald sum; the
   Makov–Payne estimate is reported as a diagnostic and never added.
-- **MOPAC-compatibility mode is Γ-only and has no stress.** Its absolute energy depends on the
-  truncation distance. It exists to reproduce MOPAC's own solid-state numbers, not as a default.
+- **MOPAC's truncated lattice sum is not implemented.** `PbcMode::MopacCluster` (`"mopac"`) is a
+  recognized name that every entry point refuses. Solid-state heats of formation therefore differ
+  from MOPAC's for two reasons, both deliberate: the monopoles are summed by Ewald rather than cut
+  off, and the dispersion is summed out to 30 Å where MOPAC damps it to nothing at 6.5 Å in a solid.
+  The second is the larger: −29.4 against −21.6 kcal/mol for a cell of 64 H₂ molecules on a 3.2 Å cubic lattice, −8.1 against
+  −6.9 for a polyethylene chain of 22 carbons per cell.
 - **Only k-mesh shifts of 0 and ½ are supported**, per periodic direction. The mesh `{(i+s)/n}` is
   closed under `k → −k` only when `2s` is an integer, and both the real-part density assembly
   `P(T) = Σ_k w_k Re[e^{−ik·T}P(k)]` and the Born–von Kármán exchange construction require that
@@ -199,82 +151,28 @@ approximated.
 - **The EH+ gradient diverges on the acceptor's dihedral axis.** The correction uses a dihedral
   about the acceptor's `R–X` axis, which is undefined when the hydrogen sits on that axis, and
   nothing damps it there — the force grows as `1/ρ`, reaching 50 kcal/mol/Bohr half a degree out
-  against about 3 for a normal hydrogen bond, and MOPAC's degenerate branch adds a 0.26 kcal/mol
-  step within `1e-6` rad. A property of the model, MOPAC's included; measured in
+  against about 3 for a normal hydrogen bond, and on the axis itself the energy takes another value, 0.26 kcal/mol off in the
+  measured case. A property of the model, MOPAC's included; measured in
   [singularities.md](singularities.md), which also gives the repair and why it is not applied.
 
 ### Perturbation theory and fields
 
-- **A `q` finer than the k mesh gives a wrong answer, with a warning rather than a refusal.** The
-  response couples `k` with `k + q`, so an `n × n × n` mesh cannot resolve `q ≪ 1/n`. Diamond on a
-  `3³` mesh at `q = 1/160` returns acoustic modes at −2977 and −231 cm⁻¹ where three near-zero ones
-  belong. It is a sampling limit, not a defect in the construction — the residue converges away
-  with the mesh and every identity stays exact — so it warns and proceeds, because there is no
-  sharp threshold and a coarse survey is a legitimate thing to run. `PM7_QUIET` silences it. See
-  [pbc.md](pbc.md#the-k-mesh-has-to-be-able-to-hold-your-q).
-
-  (Two entries stood here through v0.2.1 and both were **wrong**. One said `dynamical_matrix_dfpt`
-  reached no binding: it had reached all five surfaces since 0.2.1 shipped. The other was true —
-  the LO–TO application methods had no caller anywhere — and is fixed in 0.2.2, where
-  `lo_to_direction` on either phonon route returns the split frequencies directly. What was
-  genuinely missing was the *package* namespace: `pm7_rs.dfpt` raised `AttributeError` while
-  `pm7_rs.frequencies` worked, which read as the feature being absent.)
-- ~~**Metallic DFPT is not supported.**~~ **Supported since 0.2.2, with smearing, except for the
-  Fermi-level shift at `q = 0`.** The general band-pair form `[f_n(k) − f_m(k+q)]/[ε_n(k) −
-  ε_m(k+q)]` was always here and the `k` and `k + q` meshes were always filled together against one
-  Fermi level. What refused a metal was the **gate**: any fractional occupation was turned away,
-  which excludes every smeared metal — including the ones where smearing is exactly what makes the
-  response well defined.
-
-  The gate is now on **gaplessness without smearing**, which is the condition that actually makes
-  the denominators singular. Where a band crosses `E_F`, `Δf/Δε` is a `0/0`; a smeared occupation
-  makes it finite because `Δf` then goes to zero with `Δε` at a rate the smearing function fixes,
-  while an unsmeared step leaves the answer decided by which pairs fell inside the `1e-8`
-  denominator floor — a property of the floor rather than of the system. bcc Li is refused without
-  smearing, with the message naming the highest occupied level, the lowest empty one and `E_F`;
-  with Fermi–Dirac at 0.3 eV it converges to residual `1.6e-11` with `D(q)` Hermitian to `1.4e-17`.
-
-  **What is still missing is the Fermi-level shift and its intraband term** (de Gironcoli, *Phys.
-  Rev. B* **51**, 6773 (1995)). A `q = 0` perturbation of a metal moves `E_F`; for `q ≠ 0` that term
-  vanishes by symmetry, because the perturbation has no uniform component to shift the chemical
-  potential with. So the wavevectors a phonon dispersion is made of are complete and the zone centre
-  of a metal is not.
-
-  **From 0.2.3 that zone centre is refused rather than answered.** Documenting an incompleteness is
-  not the same as reporting it: `phonons`, `born_charges` and `static_dielectric` all reach `q = 0`,
-  and an incomplete response there is indistinguishable from a complete one in the result. The gate
-  is on the occupations — not on the entropy, which Methfessel–Paxton can take through zero with the
-  occupations still fractional — at a threshold of `1e-3`, chosen from the gap between the two
-  populations rather than from a derivation. On PM7 ZnS, whose gap is a strong function of the mesh:
-  a *gapless* 3×3×3 or 4×4×4 mesh puts **a third of a state** on either side of `E_F`, while every
-  gapped case sits at `5.7e-6` or below. The refusal names the three ways on — any `q ≠ 0`, a finer
-  mesh that opens a gap a coarse one missed, or a narrower width on a cell that does have one. A
-  smearing that leaves the occupations integral, which is the ordinary use, is unaffected.
-
-  This is why `examples/crystal_phonons.py` runs ZnS and CaF₂ at 4×4×4 rather than 3×3×3: on the
-  coarse mesh PM7 makes them spuriously metallic, and the zone-centre spectra they used to return —
-  with the right degeneracies, which is what made them convincing — were incomplete.
-- **LO–TO splitting is 3-D only.** The non-analytic term's `q → 0` limit has a different form in
-  one and two dimensions, where the macroscopic field of a polarization wave is not
-  `4π (q·Z*)² / (q·ε^∞·q)`. `DfptFieldResult::non_analytic` returns an error for a cell with no
-  volume rather than inventing one, and the caller must supply `q̂` — the limit is
-  direction-dependent, so a silently chosen direction would be a wrong answer.
-- ~~**Born charges and `ε^∞` are closed-shell only.**~~ **Unrestricted since 0.2.2.** The field
-  reaches the response through the commutator `[H, r]`, and an unrestricted cell has two different
-  `H` — so it now carries a commutator, a band basis and a response density **per spin**, and the
-  dipole is the sum of each channel contracted against its own. That was exactly what the refusal
-  said had to happen; it is what happens.
-
-  Validated the way the phonon path was: forcing UHF on a **closed shell** reproduces the
-  restricted Born charges and polarizability to `10⁻⁸`, which is the check that would catch a
-  factor of two, a channel counted twice, one commutator serving both spins, or a contraction done
-  in the wrong band basis. A genuine doublet satisfies `Σ_A Z*_A = 0` to `10⁻⁸` and gives an answer
-  that is **not** the closed-shell one — the second half matters, because an implementation that
-  quietly averaged the channels would pass every sum rule while returning the restricted result.
-- **`ε^∞` is qualitative, `Z*` is quantitative.** PM7's minimal valence basis has no polarization
-  functions, so the dielectric tensor comes out low by a factor of two to five (diamond 1.12 vs
-  5.7; LiF 1.01 vs 1.92) while Born charges land on experiment (LiF `Z* = +1.03` vs ~1.04). This
-  is the model, not the k mesh: both are converged to four figures by `5×5×5`. See
+- **A partially occupied cell has no field response.** A metal screens a static uniform field completely,
+  so its Born charges, `ε^∞`, `ε⁰`, LO–TO term and infrared intensities do not exist and are refused.
+  Its phonons are complete at every `q` as long as the occupations are smeared. Without smearing a
+  gapless cell is refused: its response is a `0/0`. Some cells, PM7's
+  MgO, CaF₂ and ZnS among them, have no gap in the solution with the symmetry of the lattice, and without a
+  smearing go to a lower one that opens a gap by giving that symmetry up ([pbc.md](pbc.md)).
+- **A metal's SCF can have several solutions**, above all with a wide Methfessel–Paxton smearing on a few
+  k points, where the occupations are not monotone in the energy. The one with the symmetry of the lattice is reported,
+  though lower ones may exist. The forces belong to the solution that was found; a displacement can lead to another one.
+- **Nothing splits at the zone centre of a chain or a slab.** The macroscopic field of a long
+  polarization wave vanishes there with `q`, so the LO–TO term is zero in one and two dimensions, and
+  the longitudinal branch separates with a finite slope that `dfpt` at small `q` shows. In a crystal the
+  limit depends on the direction, so `q̂` has to be given.
+- **`ε^∞` is too small, `Z*` is quantitative.** PM7's minimal valence basis has no polarization
+  functions, so the dielectric tensor comes out a quarter to a third low (diamond 4.24 vs 5.7; LiF 1.32
+  vs 1.92) while Born charges land on experiment (LiF `Z* = +1.03` vs ~1.04). See
   [fidelity.md](fidelity.md).
 - **`Z*` along a periodic direction needs a converged k mesh, and a folded supercell needs more
   of one.** A cell and its commensurate double agree to `10⁻⁶` once the mesh is reasonable
@@ -295,6 +193,11 @@ approximated.
   and the Berry string length at once, and an axis with fewer than three points is reported
   unresolved rather than as zero. The two treatments refuse to be combined.
 
+  Crystals whose solution has given the symmetry of the lattice up are a **known limit** of `run_finite_field`, which is
+  `finite_field` in Python: ZnS, ZnSe, MgO, CaO and CaF₂ often stop with "did not converge" in a field that is not zero. What runs out is
+  `field_max_iterations`, whatever the message says of `max_scf`. A `scf_tolerance` of 1e-9 helps for ZnS and ZnSe. For MgO and
+  CaO the polarization itself is not defined: the Berry phases of neighbouring strings are half a turn apart, and that is an error.
+
   Divide and conquer refuses a field outright, because each subsystem builds its own core
   Hamiltonian.
 - **The Berry-phase polarization is 3-D and closed-shell.** The quantum is `a_α/Ω` and `Ω` has to
@@ -308,9 +211,7 @@ approximated.
   mass-weighted uniform translations — a subspace of dimension three, so `skipped_modes` is three by
   construction rather than by a threshold. `soft_optical_modes` counts optical modes at or below
   zero: non-zero means the geometry is not at a minimum and the number returned is missing most of
-  the ionic term while still looking like an answer. `SOFT_MODE_FLOOR`, the `1e-6` cut this used
-  through 0.2.2, is **removed** — a breaking change, and the second of the two magnitude tests
-  0.2.3 exists to abolish.
+  the ionic term while still looking like an answer.
 
 ### Divide and conquer
 
@@ -320,6 +221,10 @@ approximated.
   energy and the gradient both carry a residual that shrinks with the buffer. Below a 7 Å buffer
   the accuracy falls off a cliff.
 - **Below roughly 350 atoms it is slower than the exact SCF**, which is also exact.
+- **It can find another SCF solution than the exact SCF** where there are several; it neither checks for
+  saddles nor minimizes the energy directly.
+- **Diffuse atoms need a wider buffer.** The resonance integral of a pair of alkali or 5d atoms is still
+  electron-volts at 7 Å, and the buffer cuts it.
 
 ### General
 
@@ -352,10 +257,20 @@ approximated.
   real throughout, so a complex solution is not one any other part of pm7-rs could carry, and an
   instability that cannot be followed is worse than one not reported. The analysis is **off by
   default**; `stability="check"` reports, `"follow"` acts.
-- **Residual for highly d-populated transition metals.** A heat-of-formation residual of up to
-  about 0.36 kcal/mol remains for some four-coordinate, highly d-populated transition-metal
-  compounds such as TiF₄. The Mulliken charges still match MOPAC, so this is a small
-  d-integral-value difference at the *same* SCF solution — not an SCF-basin or scaling error.
+- **Several SCF solutions.** Many molecules have more than one minimum of the SCF energy, main-group diatomics and
+  transition metals above all. Neither `pm7-rs` nor MOPAC finds the lowest reliably, the two can differ by tens of
+  kcal/mol, and a scan of a bond can jump from one to the other. See
+  [fidelity.md](fidelity.md#where-the-scf-solution-is-not-mopacs) for how often, and what helps. On a k mesh
+  a run without smearing, and an open shell that is no metal, is solved from several starts and the lowest is kept, which is
+  no guarantee either ([pbc.md](pbc.md#which-solution-is-reported)). A molecule is solved from one.
+- **A long saturated chain that has lost an electron converges slowly.** The hole can sit almost anywhere
+  along the chain at the same energy. The cation of C60H122 takes some 500 iterations, about two minutes on
+  two cores, where its neutral molecule takes a second. It ends at MOPAC's solution.
+- **An Si–O–H oxygen with two silicons or two hydrogens** (a protonated siloxane, `Si–OH₂⁺`). The Si–O–H
+  correction takes one of each, the one that comes last in the input, as MOPAC does. So the energy of such
+  an ion depends on the order of its atoms, by up to a few kcal/mol.
+- **No molecular-mechanics amide term.** MOPAC adds one to every peptide bond by default. To compare
+  such a molecule, run MOPAC with `NOMM`.
 
 PM7 is an empirical model. Agreement with a MOPAC implementation does not imply ab-initio accuracy
 outside the model's parameterization domain.

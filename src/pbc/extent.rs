@@ -11,7 +11,7 @@
 //!
 //! # The conversion is a depolarization problem, not a division
 //!
-//! The naive step is `ε = 1 + 4πα/(measure · extent)`. That is right along directions where the
+//! The naive step is `ε = 1 + 4πe²α/(measure · extent)`. That is right along directions where the
 //! induced polarization creates **no** macroscopic field, and wrong along the others, because the
 //! `α` this crate computes is the response to the *external* field: the induced charges interact
 //! through the same Coulomb operator the SCF uses, so for a slab polarized along its normal the
@@ -24,9 +24,13 @@
 //! it**: `∂μ_a/∂f_b` in MOPAC's `FIELD=` convention, where `f` is the *potential gradient* rather
 //! than the physical field (convention C-1). In that convention the physical susceptibility is
 //! `χ = −(∂μ/∂f)/volume`, which is why the three-dimensional formula reads
-//! `ε = δ − (4π/Ω) ∂μ/∂f` with a **minus** (convention C-6). The negation happens once, here, so a
+//! `ε = δ − (4πe²/Ω) ∂μ/∂f` with a **minus** (convention C-6). The negation happens once, here, so a
 //! caller holding a `polarizability` cannot pair it with the wrong sign — and the test that the
 //! three-dimensional case closes on [`crate::dfpt::born_and_dielectric`] is what holds that fixed.
+//!
+//! # The unit
+//!
+//! `∂μ/∂f` is in atomic units, where `e²` is one and it is a volume in Bohr³.
 //!
 //! With `χ` the external-field susceptibility and `N` the depolarization factor of the assumed
 //! body along a principal axis,
@@ -163,10 +167,10 @@ fn eigen2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
 /// `ε = 1 + 4πχ / (1 − 4πNχ)` for one principal value.
 fn scalar_epsilon(chi: f64, n: f64) -> Result<f64> {
     let denominator = 1.0 - 4.0 * std::f64::consts::PI * n * chi;
-    if denominator.abs() < 1.0e-12 {
+    if denominator < 1.0e-12 {
         return Err(Pm7Error::InvalidInput(format!(
             "the depolarization denominator 1 - 4πNχ is {denominator:.3e}, so the assigned extent \
-             puts this cell at the polarization catastrophe: the assumed body would screen its own \
+             puts this cell at or past the polarization catastrophe: the assumed body would screen its own \
              field completely. The extent is too small for the polarizability, which usually means \
              it is smaller than the atoms it is meant to contain."
         )));
@@ -175,6 +179,9 @@ fn scalar_epsilon(chi: f64, n: f64) -> Result<f64> {
 }
 
 /// `ε^∞` from a raw polarizability, an assigned extent, and the depolarization of the assumed body.
+///
+/// `alpha` is in atomic units (Bohr³) with MOPAC's sign, exactly as
+/// [`crate::dfpt::DfptFieldResult::polarizability`] reports it.
 ///
 /// `measure` is the cell's own periodic measure — an area for a slab, a length for a wire — so
 /// `measure · extent` is the assigned volume per cell. `axis` is the slab normal or the wire axis;
@@ -294,7 +301,7 @@ impl SheetInvariants {
 mod tests {
     use super::*;
 
-    /// A diagonal field derivative whose **physical** polarizability is (xx, yy, zz).
+    /// A diagonal field derivative whose **physical** polarizability is (xx, yy, zz) Bohr³.
     ///
     /// The negation is convention C-1: these functions take the derivative MOPAC's FIELD=
     /// produces, and a normal material is positive there only after the sign flip. Writing the

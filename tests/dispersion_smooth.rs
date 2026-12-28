@@ -21,12 +21,14 @@
 //! transition, in exchange for removing a rare discontinuity. That is a worse trade than doing
 //! nothing, and nothing but a finite difference catches it.
 
+mod ev_units;
+use ev_units::{analytic_hessian, closed_form_gradient};
 use pm7_rs::constants::ANGSTROM_TO_BOHR;
 use pm7_rs::math::Vec3;
-use pm7_rs::{closed_form_gradient, run_pm7, Atom, Molecule, Pm7Options, Pm7Parameters};
+use pm7_rs::{run_pm7, Atom, Molecule, Pm7Options, Pm7Parameters};
 
-/// Methane with its fourth C–H bond at `d` Å. The C–H bonding threshold is `1.3(0.76 + 0.31)`
-/// = 1.391 Å, so `d` sweeping past that flips the carbon's neighbour count from 4 to 3.
+/// Methane with its fourth C–H bond at `d` Å. The C–H bonding threshold is `1.25(0.77 + 0.37)`
+/// = 1.425 Å, MOPAC's, so `d` sweeping past that flips the carbon's neighbour count from 4 to 3.
 fn methane(d: f64) -> Molecule {
     let a = ANGSTROM_TO_BOHR;
     let s = d / 1.09;
@@ -56,7 +58,7 @@ fn methane(d: f64) -> Molecule {
 
 fn options(smooth: bool) -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-10,
         max_scf: 500,
         smooth_dispersion: smooth,
@@ -70,7 +72,7 @@ fn options(smooth: bool) -> Pm7Options {
 /// A second difference cannot be read against a fixed bound, because a smooth function has one
 /// too. What separates them is the **sample spacing**: a step keeps its second difference as `h`
 /// shrinks, and curvature falls as `h²`. Measured on the dispersion energy alone (no SCF), across
-/// the 1.391 Å C–H threshold:
+/// the 1.425 Å C–H threshold:
 ///
 /// | h (Å) | discrete | ratio | smooth | ratio |
 /// |---|---|---|---|---|
@@ -88,7 +90,7 @@ fn options(smooth: bool) -> Pm7Options {
 /// curvature standing over an 8.6e-5 eV step and reported the smooth path as still stepping.
 #[test]
 fn the_smooth_coefficient_removes_the_step_the_discrete_one_has() {
-    let centre = 1.3910_f64;
+    let centre = 1.4250_f64;
     let second_difference = |h: f64, smooth: bool| {
         let at = |x: f64| {
             if smooth {
@@ -160,7 +162,7 @@ fn away_from_a_threshold_the_two_paths_agree() {
 fn the_smooth_gradient_matches_a_finite_difference_at_the_threshold() {
     let params = Pm7Parameters::standard().unwrap();
     let opts = options(true);
-    let molecule = methane(1.391);
+    let molecule = methane(1.425);
     let analytic = closed_form_gradient(&molecule, &params, &opts)
         .unwrap()
         .gradient;
@@ -194,6 +196,37 @@ fn the_smooth_gradient_matches_a_finite_difference_at_the_threshold() {
     );
 }
 
+/// The Hessian took the discrete coefficients whatever the option said, so at a threshold it was
+/// the second derivative of something else.
+#[test]
+fn the_smooth_hessian_is_the_derivative_of_the_smooth_gradient() {
+    let params = Pm7Parameters::standard().unwrap();
+    let opts = options(true);
+    let cell = pm7_rs::Cell::cubic(9.0 * ANGSTROM_TO_BOHR).unwrap();
+    for molecule in [methane(1.44), methane(1.44).with_cell(cell)] {
+        let hessian = analytic_hessian(&molecule, &params, &opts, 1.0e-3).unwrap();
+        let step = 1.0e-3;
+        // The stretched hydrogen along its bond, which moves the carbon's count.
+        for dof in [12, 13] {
+            let shifted = |sign: f64| {
+                let mut m = molecule.clone();
+                let axis = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)][dof % 3];
+                m.atoms[dof / 3].position += axis * (sign * step);
+                closed_form_gradient(&m, &params, &opts).unwrap().gradient
+            };
+            let (plus, minus) = (shifted(1.0), shifted(-1.0));
+            for row in 0..15 {
+                let fd = (plus[row / 3] - minus[row / 3]).get(row % 3) / (2.0 * step);
+                let analytic = hessian[(row, dof)];
+                assert!(
+                    (analytic - fd).abs() < 1.0e-4,
+                    "({row}, {dof}): analytic {analytic:.6e}, numerical {fd:.6e}"
+                );
+            }
+        }
+    }
+}
+
 /// Switching the option off changes nothing at all.
 ///
 /// At the dispersion function rather than the total energy: comparing total energies compares two
@@ -201,7 +234,7 @@ fn the_smooth_gradient_matches_a_finite_difference_at_the_threshold() {
 /// on the last two bits of a converged density rather than on anything to do with dispersion.
 #[test]
 fn the_default_path_is_untouched() {
-    for d in [1.09, 1.30, 1.3910, 1.60] {
+    for d in [1.09, 1.30, 1.4250, 1.60] {
         let molecule = methane(d);
         let a = pm7_rs::dispersion::dispersion_energy(&molecule);
         let b = pm7_rs::dispersion::dispersion_energy_cut(&molecule, f64::INFINITY);

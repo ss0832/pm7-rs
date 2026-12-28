@@ -47,7 +47,7 @@ fn diamond_chain(n: usize) -> Molecule {
 
 fn options() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 500,
         pbc: Some(PbcOptions {
@@ -96,7 +96,7 @@ fn the_block_size_is_a_memory_knob_and_not_a_numerical_one() {
             }
         }
         assert!(
-            worst < 1.0e-10 * scale.max(1.0),
+            worst < 1.0e-10 * scale,
             "block {block}: D(q) differs from the unblocked result by {worst:.3e} against a \
              largest element of {scale:.3e}. A block boundary is meant to reassociate the sum, \
              not to change which terms are in it."

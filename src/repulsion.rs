@@ -13,6 +13,7 @@ use crate::math::Vec3;
 use crate::params::{Pm7Element, Pm7Parameters};
 use crate::system::Molecule;
 
+/// The core–core repulsion of a molecule, in eV.
 pub fn core_core_energy(molecule: &Molecule, params: &Pm7Parameters) -> Result<f64> {
     use rayon::prelude::*;
     let n = molecule.atoms.len();

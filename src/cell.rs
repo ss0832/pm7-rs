@@ -171,12 +171,14 @@ impl AxisRotation {
 
 /// A periodic cell: up to three translation vectors in **Bohr**.
 ///
-/// `vectors[0..dim]` are the periodic translation vectors; entries beyond `dim` are ignored and
-/// stored as zero.
+/// `vectors[0..dim]` are the periodic translation vectors. The other rows take no part in any
+/// calculation; they and `axes` are kept so the lattice can be written back the way it was given
+/// ([`Cell::given_rows_angstrom`]): a slab's vacuum row, and the caller's axis order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
     vectors: [Vec3; 3],
     periodicity: Periodicity,
+    axes: AxisRotation,
 }
 
 impl Cell {
@@ -204,6 +206,7 @@ impl Cell {
         let cell = Self {
             vectors: stored,
             periodicity,
+            axes: AxisRotation::IDENTITY,
         };
         cell.check_independent()?;
         Ok(cell)
@@ -235,13 +238,72 @@ impl Cell {
         rows: &[[f64; 3]; 3],
         pbc: [bool; 3],
     ) -> Result<(Option<Self>, AxisRotation)> {
+        Self::from_rows_pbc(
+            &rows.map(|row| row.map(|x| x * crate::constants::ANGSTROM_TO_BOHR)),
+            pbc,
+        )
+    }
+
+    /// [`Cell::from_angstrom_rows_pbc`] with the rows in Bohr.
+    pub fn from_rows_pbc(
+        rows: &[[f64; 3]; 3],
+        pbc: [bool; 3],
+    ) -> Result<(Option<Self>, AxisRotation)> {
         let rotation = AxisRotation::for_flags(pbc);
-        let ordered = rotation.apply(*rows);
+        let ordered = rotation
+            .apply(*rows)
+            .map(|row| Vec3::new(row[0], row[1], row[2]));
         let dim = pbc.iter().filter(|p| **p).count();
         if dim == 0 {
             return Ok((None, rotation));
         }
-        Ok((Some(Self::from_angstrom_rows(&ordered[..dim])?), rotation))
+        let mut cell = Self::new(&ordered[..dim])?;
+        for (slot, row) in cell.vectors.iter_mut().zip(ordered).skip(dim) {
+            if [row.x, row.y, row.z].iter().all(|x| x.is_finite()) {
+                *slot = row;
+            }
+        }
+        cell.axes = rotation;
+        Ok((Some(cell), rotation))
+    }
+
+    /// The same open directions and axis order as `self`, with other periodic vectors.
+    fn with_vectors(&self, vectors: &[Vec3]) -> Result<Self> {
+        let mut out = Self::new(vectors)?;
+        let dim = out.dim();
+        out.vectors[dim..].copy_from_slice(&self.vectors[dim..]);
+        out.axes = self.axes;
+        Ok(out)
+    }
+
+    /// The lattice as the caller gave it: three rows in Ångström, in the caller's axis order, with
+    /// the rows of the open directions unchanged. A row that was never given is zero.
+    pub fn given_rows_angstrom(&self) -> [[f64; 3]; 3] {
+        self.given_rows()
+            .map(|row| row.map(|x| x * crate::constants::BOHR_TO_ANGSTROM))
+    }
+
+    /// [`Cell::given_rows_angstrom`] in Bohr.
+    pub fn given_rows(&self) -> [[f64; 3]; 3] {
+        self.axes.undo(self.vectors.map(|v| [v.x, v.y, v.z]))
+    }
+
+    /// Three things listed by lattice vector, in the caller's axis order.
+    pub(crate) fn as_given<T: Copy>(&self, by_axis: [T; 3]) -> [T; 3] {
+        self.axes.undo(by_axis)
+    }
+
+    /// The caller's number for lattice vector `k`.
+    pub(crate) fn given_axis(&self, k: usize) -> usize {
+        self.as_given([0, 1, 2])
+            .iter()
+            .position(|&own| own == k)
+            .expect("a permutation of three axes")
+    }
+
+    /// Which directions repeat, in the caller's axis order.
+    pub fn given_flags(&self) -> [bool; 3] {
+        self.axes.undo(self.periodicity.flags())
     }
 
     /// An orthorhombic 3-D cell with the given edge lengths in Bohr.
@@ -432,6 +494,66 @@ impl Cell {
         (best, best_t)
     }
 
+    /// **Every** lattice translation `t` for which `|d + Σ_k t_k a_k|` is the shortest there is.
+    ///
+    /// One entry for an ordinary displacement; two, four or eight when `d` lies on a face, an edge
+    /// or a corner of the Wigner–Seitz cell. A quantity that belongs to a residue class of `d` and
+    /// has to be given a place in real space goes to these images in equal parts: that choice
+    /// depends on the crystal alone, and not on which copy of an atom the input happens to list.
+    pub fn nearest_images(&self, d: Vec3) -> Vec<[i32; 3]> {
+        // Loose enough for coordinates typed to six decimals, which is how a symmetric structure
+        // usually arrives.
+        self.images_within(d, 1.0e-5)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Lattice translations `t` whose `|d + Σ_k t_k a_k|` is within `margin` of the shortest one,
+    /// each with that excess, in Bohr.
+    ///
+    /// The search is bounded by the length of the best image found, not by a fixed `±1`, so it is
+    /// right for a strongly skewed cell too.
+    pub fn images_within(&self, d: Vec3, margin: f64) -> Vec<([i32; 3], f64)> {
+        let dim = self.periodicity.dim();
+        let (shortest, centre) = self.minimum_image(d);
+        if dim == 0 {
+            return vec![(centre, 0.0)];
+        }
+        let start = shortest.norm();
+        let recip = self.reciprocal();
+        let frac = self.to_fractional(shortest);
+        let frac = [frac.x, frac.y, frac.z];
+        // `|d'| ≤ L` bounds each fractional coordinate of `d'` by `L·|b_k|`.
+        let range = |k: usize| -> std::ops::RangeInclusive<i32> {
+            if k >= dim {
+                return 0..=0;
+            }
+            let bound = (start + margin) * recip[k].norm() + 1.0e-6;
+            (-bound - frac[k]).ceil() as i32..=(bound - frac[k]).floor() as i32
+        };
+        let mut candidates = Vec::new();
+        for i in range(0) {
+            for j in range(1) {
+                for k in range(2) {
+                    let step = [i, j, k];
+                    candidates.push((step, (shortest + self.translation(step)).norm()));
+                }
+            }
+        }
+        let best = candidates.iter().map(|c| c.1).fold(start, f64::min);
+        candidates
+            .into_iter()
+            .filter(|c| c.1 <= best + margin)
+            .map(|(s, length)| {
+                (
+                    [centre[0] + s[0], centre[1] + s[1], centre[2] + s[2]],
+                    length - best,
+                )
+            })
+            .collect()
+    }
+
     /// Every integer cell index `t` whose translation could bring two atoms within `cutoff`
     /// (Bohr) of each other, given that both atoms already lie in the central cell.
     ///
@@ -473,13 +595,13 @@ impl Cell {
     pub fn strained(&self, eps: &Mat3) -> Result<Self> {
         let f = |v: Vec3| v + eps.mul_vec(v);
         let v: Vec<Vec3> = self.vectors().iter().map(|a| f(*a)).collect();
-        Self::new(&v)
+        self.with_vectors(&v)
     }
 
     /// Scale every lattice vector by `s` (isotropic volume change).
     pub fn scaled(&self, s: f64) -> Result<Self> {
         let v: Vec<Vec3> = self.vectors().iter().map(|a| *a * s).collect();
-        Self::new(&v)
+        self.with_vectors(&v)
     }
 
     /// Build the `n[0] × n[1] × n[2]` Born–von Kármán supercell of this cell.
@@ -498,9 +620,19 @@ impl Cell {
             }
             if k >= dim && nk != 1 {
                 return Err(Pm7Error::InvalidInput(format!(
-                    "cannot repeat non-periodic direction {k} of a {dim}-D cell {nk} times"
+                    "cannot repeat non-periodic direction {} of a {dim}-D cell {nk} times",
+                    self.given_axis(k)
                 )));
             }
+        }
+        if crate::pbc::kpoints::mesh_size(n).is_none() {
+            return Err(Pm7Error::InvalidInput(format!(
+                "a {}x{}x{} supercell has more than the {} cells one can have",
+                n[0],
+                n[1],
+                n[2],
+                crate::pbc::kpoints::MAX_POINTS
+            )));
         }
         let v: Vec<Vec3> = (0..dim).map(|k| self.vectors[k] * n[k] as f64).collect();
         let mut shifts = Vec::with_capacity(n[0] * n[1] * n[2]);
@@ -511,7 +643,7 @@ impl Cell {
                 }
             }
         }
-        Ok((Self::new(&v)?, shifts))
+        Ok((self.with_vectors(&v)?, shifts))
     }
 
     fn check_independent(&self) -> Result<()> {

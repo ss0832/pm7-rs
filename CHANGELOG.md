@@ -5,6 +5,253 @@ All notable changes to `pm7-rs` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-28
+
+### Changed: atomic units, and NumPy arrays
+
+**Read this before upgrading. Numbers you pass and numbers you read have changed their unit, and most of
+them without changing their name.** `pm7_rs` in Rust, `pm7_rs.native` in Python and the two command lines
+are now in atomic units: Bohr, Hartree and what is built from them. The ASE calculator is in Å and eV, as it
+was. Its methods that return a dictionary (`get_orbitals`, `get_phonons`, …) hold NumPy arrays now.
+
+A call of 0.2.4
+
+```python
+out = native.stress(numbers, positions, cell=cell, smearing=("fermi", 0.1), field=None)
+sigma = out["stress"]                              # eV/Å³
+```
+
+is now
+
+```python
+from pm7_rs.constants import ANGSTROM_TO_BOHR      # 1.8897261246257702
+out = native.stress(numbers, np.asarray(positions) * ANGSTROM_TO_BOHR,
+                    cell=np.asarray(cell) * ANGSTROM_TO_BOHR,
+                    smearing={"kind": "fermi", "width_ev": 0.1})
+sigma = out["stress_ev_per_angstrom3"]             # out["stress"] is in Hartree/Bohr³
+```
+
+What keeps its value: every key, field and method that **names** its unit (`energy_ev`, `total_ev`,
+`forces_ev_per_angstrom`, `hessian_ev_per_angstrom2`, `dipole_debye`, `force_constants_ev_per_bohr2`, …),
+frequencies in cm⁻¹, heats of formation in kcal/mol, infrared intensities in km/mol, masses in amu,
+charges, coordinates in `Molecule` and `Cell` (always Bohr), XYZ files and `--cell`, `--dandc`,
+`--slab-thickness`, `--wire-cross-section` (Å), and `slab_thickness=`, `wire_cross_section=`, `offset=` and
+`exchange_cutoff=` (always Bohr). Defaults are the old ones in the new unit. The factors below are the only
+change a unit makes; the results that were wrong and moved for that reason are
+[listed after them](#fixed-results-that-differ-from-024-by-more-than-a-unit).
+
+Multiply an **argument** of 0.2.4 by the factor:
+
+| Python `native` | was | is | factor |
+|---|---|---|---|
+| `positions`, `cell` | Å | Bohr | 1.8897261246 |
+| `buffer` | Å | Bohr | 1.8897261246 |
+| `gtol` | eV/Bohr | Hartree/Bohr | 0.0367493222 |
+| `stress_tol` | eV/Bohr^d | Hartree/Bohr^d | 0.0367493222 |
+| `smearing` as `(kind, width)` | eV | Hartree | 0.0367493222, or `{"kind": …, "width_ev": …}` |
+| `field` | V/Å | atomic units | 0.0194469038 |
+| `field` of `finite_field` | V/Bohr | atomic units | 0.0367493222 |
+| `field_tolerance` | eV | Hartree | 0.0367493222 |
+
+| Rust | was | is | factor |
+|---|---|---|---|
+| `ExternalField::new` | V/Å | atomic units | 0.0194469038, or `ExternalField::from_volts_per_angstrom` |
+| `Pm7Options::{e_tol, adiis_switch, level_shift}` | eV | Hartree | 0.0367493222 |
+| `OptOptions::{gtol, stress_tol}` | eV/Bohr, eV/Bohr^d | Hartree/Bohr, Hartree/Bohr^d | 0.0367493222 |
+| the `hessian` given to `vibrational_modes_from` and `vibrational_modes_projected` | eV/Bohr² | Hartree/Bohr² | 0.0367493222 |
+| `FiniteFieldOptions::tol`, the field of `run_finite_field` | eV, V/Bohr | atomic units | 0.0367493222 |
+
+| both command lines | was | is | factor |
+|---|---|---|---|
+| `--field` | V/Å | atomic units | 0.0194469038 |
+| `--gtol`, `--stress-tol` | eV/Bohr, eV/Bohr^d | Hartree/Bohr, Hartree/Bohr^d | 0.0367493222 |
+| `--smearing KIND WIDTH` | eV | Hartree | 0.0367493222 |
+
+A **result** of 1.0.0 is that of 0.2.4 times the factor:
+
+| Python `native` | was | is | factor |
+|---|---|---|---|
+| `stress`, `stress_voigt`, crystal | eV/Å³ | Hartree/Bohr³ | 0.0054456877 |
+| — layer | eV/Å² | Hartree/Bohr² | 0.0102908583 |
+| — chain | eV/Å | Hartree/Bohr | 0.0194469038 |
+| `max_stress` in `trajectory` | eV/Bohr^d | Hartree/Bohr^d | 0.0367493222 |
+| `eigenvalues` (`frequencies`), `softest_kept` | eV/(Å²·amu) | Hartree/(Bohr²·mₑ) | 5.6453581e-6 |
+| `mode_dipole_derivatives` | e/√amu | e/√mₑ | 0.0234217828 |
+| `polarizability`, `dielectric_origin_sensitivity` | e·Bohr/(V/Bohr) | Bohr³ | 27.2113862460 |
+| `field` of `finite_field` | V/Bohr | atomic units | 0.0367493222 |
+
+| Rust | was | is | factor |
+|---|---|---|---|
+| `GradientResult::{gradient, forces, max_gradient}`, `numerical_gradient`, `DandcDerivatives::gradient`, `OptStep::max_gradient` | eV/Bohr | Hartree/Bohr | 0.0367493222 |
+| `energy_at_fixed_density`, `electronic_energy_at_fixed_density` (and `_with`), `electronic_gradient_fixed_density` (and `_spin`), `fixed_density_gradient` (and `_with`, `_uhf`) | eV, eV/Bohr | Hartree, Hartree/Bohr | 0.0367493222 |
+| `analytic_hessian`, `numerical_hessian`, the `hessian` of `VibrationalModes`, `HessianSolution` and `IrSpectrum`, `ForceConstants`, `DfptResult::force_constants`, `NonAnalytic::matrix` | eV/Bohr² | Hartree/Bohr² | 0.0367493222 |
+| `eigenvalues`, `dynamical_matrix`, `StaticDielectric::softest_kept` | eV/(Å²·amu) | Hartree/(Bohr²·mₑ) | 5.6453581e-6 |
+| `StressResult`, `DandcDerivatives::stress`, `OptStep::max_stress` | eV/Bohr^d | Hartree/Bohr^d | 0.0367493222 |
+| `Pm7Result::{mo_energies, mo_energies_beta, band_energies}`, `BandStructure::{energies, energies_beta}` | eV | Hartree | 0.0367493222 |
+| `Pm7Result::dipole` (`DipoleBreakdown`) | Debye | e·Bohr | 0.3934302695 |
+| `polarizability`, `dielectric_origin_sensitivity`, the `polarizability` of `DfptFieldResult` and `ExtentDielectric` | e·Bohr/(V/Bohr) | Bohr³ | 27.2113862460 |
+| `IrSpectrum::mode_dipole_derivatives` | e/√amu | e/√mₑ | 0.0234217828 |
+| `FiniteFieldResult::field` | V/Bohr | atomic units | 0.0367493222 |
+
+| `--json` of both command lines | was | is | factor |
+|---|---|---|---|
+| `polarizability` (`born`, `dielectric`) | e·Bohr/(V/Bohr) | Bohr³ | 27.2113862460 |
+| `acoustic_residual` of `phonons`, Rust | eV/Bohr² | Hartree/Bohr² | 0.0367493222 |
+| `stress`, `stress_voigt`, `max_stress`, `eigenvalues`, `mode_dipole_derivatives`, Python | as in `native` above | | |
+
+The screens of the two command lines are in atomic units. Their `--json` keeps every other key, and those name
+their unit.
+
+**Added beside them**: for every key in eV, Å or Debye one in atomic units (`energy_hartree`,
+`positions_bohr`, `cell_bohr`, `volume_bohr3`, `dipole_e_bohr`, `fermi_hartree`, …), in Rust a method for
+every `_ev` field (`total_hartree()`), and for the stress of `native` its old values as
+`stress_ev_per_angstrom3` and `stress_voigt_ev_per_angstrom3`. `optimize(...)["positions_bohr"]` and
+`["cell_bohr"]` go straight back in.
+
+`native` raises a `UserWarning`, and the command lines print a line, where an argument reads like the old
+unit: two atoms at half of any bond length, a field above 0.05 or a smearing above 0.015.
+
+**`native` returns NumPy arrays** for matrices and lists of numbers, which were nested lists. Dictionaries,
+keys and shapes are the same (but for `cell_angstrom`, below). Two things to change: `json.dumps(out["charges"])` needs
+`out["charges"].tolist()`, and `if out["charges"]:` or `out["a"] == out["b"]` need `len(...)` and
+`np.array_equal(...)`. Flags (`pbc`), labels, shapes and the `trajectory` of `optimize` are lists as before,
+and a complex matrix is still a `(real, imag)` pair.
+
+`PbcOptions::exchange_cutoff` and `Pm7Result::stress`, which nothing read or set, are deprecated.
+
+### Fixed: results that differ from 0.2.4 by more than a unit
+
+A number of 1.0.0 that is not the 0.2.4 one times its factor comes from this list. The values were compared
+with MOPAC 23.2.5, or with finite differences and supercells where MOPAC has nothing to compare with
+([fidelity.md](docs/fidelity.md)). Those that name their unit (`energy_ev`) and the ASE calculator move as well.
+
+**Molecules**
+
+- Two-centre integrals of elements with d orbitals and one-centre integrals of helium: CuCl 13.39 → 8.21
+  kcal/mol, up to 9 kcal/mol for compounds of Ti, Cu, Ag, Tc, Re, Ir and Lu.
+- Noble gases: XeF₂ −235.25 → −146.79 kcal/mol.
+- PM7-minus has the C≡C and Si–O–H corrections, as in MOPAC: acetylene 45.83 → 57.83 kcal/mol.
+- Dispersion of carbon in organometallics and of cobalt: up to 0.04 kcal/mol.
+- An SCF of a molecule, in a box or not, that had stopped on a saddle goes down from it, and distant atoms, ion pairs and radical ions
+  that were reported converged in a wrong state reach the right one (C and Si at 10 Å: 3452 → 317 kcal/mol).
+- The orbital energies of closed-shell ions, atoms and distant fragments were those of an extrapolated Fock
+  matrix: the HOMO of Br⁻ is −3.67 eV and not +13.02.
+- `optimize` stays on one solution of the SCF from step to step, where a fresh start at every step could jump
+  between two and never converge (BO), and looks for a lower one at the end.
+- `scf_stability` finds lower eigenvalues than before (water 7.59 → 7.50 eV) and calls a solution unstable below
+  −1e-5 eV, not −1e-4.
+- Forces, stresses and Hessians of a hydrogen bond whose C=O, N–C or O–H bond lies along z: the derivative of the dihedral about that
+  bond lost a part, up to 2.5 kcal/mol/Å in the forces. A molecule and the same one turned have the same forces now.
+- Derivatives of a hydrogen bond where two neighbours of the nitrogen or oxygen are equally far from the hydrogen keep the symmetry. They were
+  those of the neighbour that came first in the input.
+- Integrals of a bond tilted by less than 1e-7 from an axis were those of the bond along it.
+- Hessians and frequencies of a hydrogen bond with a planar nitrogen (amides, urea, nucleobases), molecule or crystal: the
+  dihedral at exactly 180° had a second derivative of rounding noise, and a mode could come out at −10⁶ cm⁻¹.
+- The Si–O–H correction of an oxygen with two silicons or two hydrogens uses the same pair as MOPAC: up to 2.4 kcal/mol for
+  SiH₃OH₂⁺.
+- Vibrations of a molecule in a field keep the rotations the field hinders, so there may be more than 3N−6.
+
+**Crystals, layers and chains**
+
+- Energies, forces, stresses and force constants: the exchange between distant cells and the layer and chain
+  sums. Γ-point energies of small cells change most (LiH −55.83 → −57.46 eV).
+- `entropy_ev` with smearing is twice what it was, and forces and stresses are the derivatives of the free energy.
+- Phonons by perturbation theory at a wavevector that the k mesh does not contain, a small one included: the exchange had a term
+  that grows as the inverse square of the distance to the nearest point of the mesh. LiF on 3×3×3 at q = 0.333 had a mode at
+  −52355 cm⁻¹, and Zn(CN)₂ had imaginary modes that shrank with the mesh. The warning about a `q` finer than the mesh is gone with it.
+- The dipole of a layer or a chain that does not lie along x, y or z has no point-charge term along the directions with a period.
+- Born charges, `ε^∞`, `ε⁰`, the LO–TO splitting, sheet and wire polarizabilities: a missing factor `e²` (27.2 in
+  the ones that are lengths, 15 to 27 in the splitting) and the relaxation of the density.
+- `ε⁰` of a crystal with degenerate modes is isotropic where symmetry says so.
+- A k-point run without smearing, and one of an open shell that is no metal, is solved from several starts and the lowest
+  result is kept: a fluorine atom in a box was up to 4 eV above the free atom, GaSb at 2×2×2 1.8 eV above its insulating
+  solution and rutile 0.7 eV. Without smearing it is then finished by minimizing the energy directly, so that cells which
+  the iteration left unconverged, distorted CaF₂, ZnO and CsCl among them, converge. A metal with smearing keeps the
+  solution with the symmetry of the lattice ([pbc.md](docs/pbc.md#which-solution-is-reported)).
+- Born charges, `ε^∞` and polarizabilities of an insulator with a smearing are those without one. The tail of the smearing
+  changed them by 16 % for LiF at 0.3 eV, and more in 0.2.4.
+- The Hessian and the Born charges of an open shell at the Γ point belong to the solution that the energy and the
+  forces are those of.
+- A stress from the ASE calculator for a layer or a chain is per volume of the cell, the vacuum included, as ASE
+  expects.
+- The stress of a layer or a chain has zeros for the directions without a period, everywhere: a strain of the vacuum
+  is no strain of the system.
+- `translations` of `phonons` lists every translation the interaction reaches, a different set from before: more for a layer, fewer for
+  a rock salt.
+- `cell_angstrom` always has three rows, in the order given.
+
+**Divide and conquer**, which `optimize` takes as well (`dandc=`): open shells (CH₃ was wrong by electronvolts) and periodic systems. The Fermi level of a
+closed shell is in the gap (in the middle of it when one subsystem holds all atoms), and `entropy_ev` and `free_energy_ev` are reported; the latter is what the
+forces are the derivatives of, also in ASE.
+
+### Fixed: what was accepted and ignored, or refused without need
+
+- A wavevector that differs from another by a reciprocal-lattice vector is the same one, LO–TO term included.
+  One with a component along a direction without a period, or that is not finite, is refused by every route.
+- `exchange_cutoff` no longer enters the energy or the stability analysis.
+- Both command lines take the same words: `--cell` and `--field` with commas or spaces, `--smearing` with short or long
+  names, all in any case. `--dandc` works for `gradient` and `forces`.
+- `initial_spin_density` (Rust) for a restricted run, and `gtol` or `stress_tol` that are not positive numbers, are errors.
+- The ASE calculator refuses what it answered with something else: the periodic methods for a molecule in a box
+  (`pbc=False`), a polarizability or `ε⁰` from a calculator built with `field=`, orbitals and vibrations with `dandc=`, a
+  Molden file of a crystal.
+- A Hessian on a k mesh, with open shells or with smearing is no longer refused for the rounding of its
+  response.
+- An SCF or an optimization that does not converge is an error or says so, on every surface. So is an SCF that knows it is on
+  a saddle and runs out of iterations on the way down.
+- A relaxation of the cell goes on past a strain of 50 %.
+- `initial_density` and `initial_spin_density` (Rust) are used on a k mesh too, where they were ignored.
+- The `acoustic_residual_*` keys of `native.phonons` are the residual before the sum rule is imposed. They were what is
+  left after it, which is zero.
+- `stress_tol` without `relax_cell`, and `orbital_response` for a crystal, are errors.
+- So are, in `native`: `smearing`, `pbc=True` or `kpoint_shift` for a molecule, `kpoint_shift` without `kpoints`,
+  `born_charges(keep_response=True)`, `divide_and_conquer(use_diis=False)`, an unknown key in `smearing`, coordinates that are
+  not (N, 3), and `numbers`, `multiplicity` or `kpoints` that are not whole. In the Rust command line: `phonons --kpoints` and
+  `dielectric --lo-to`.
+- `frequencies --json` of the Rust command line is JSON, `{"frequencies_cm": […]}`. It was a list of bare lines.
+- `born` and `dielectric` take `--field` in both command lines, and `born_charges` and `dielectric_with_extent` a `field`, also
+  from an ASE calculator that has one. Python dropped it.
+- `frequencies` and `vibrations` say so when the structure is not a stationary point, and `optimize` when a new calculation at
+  its final structure would end on a higher solution than the one it followed.
+- A k mesh or a cell that would need more memory than there is, is an error. It was a panic or the end of the process.
+- `cphf_max_iterations` is 400 by default (100 before): Hessians of some radicals stopped at 100 with an error. `dandc=` with
+  `cphf_max_iterations` or `dipole_origin`, which divide and conquer never read, is an error.
+- `optimize` tries a steepest-descent step before it gives up on a line search.
+- The Hessian of an open shell is solved by conjugate gradient, as that of a closed shell, and needs fewer iterations where
+  the solution is soft. It stopped with an error for some small radicals.
+- A phonon calculation with smearing takes no more memory than the machine has: more is an error before it starts. A cell at the Γ point whose
+  occupations are whole in spite of the smearing is solved as one without: LiF 2×2×2 needs 0.5 GB instead of 5.3.
+- The Rust command line reads the lattice of an extended XYZ file for `--pbc`, whatever the file's own `pbc` says. A direction
+  without a period may have a row of zeros, there and in `--cell`. `--dandc`
+  refuses `--dipole-origin` and `--cphf-max-iterations`.
+- `finite_field` works. In 0.2.4 every call ended in "k-point SCF needs the translation-resolved core".
+- `finite_field` and `berry_polarization` refuse a crystal whose Berry phases are half a turn apart from one string to the next, as for
+  MgO and CaO. The average would jump by a fraction of the quantum for the smallest field.
+- `max_stress` of an optimization is the largest component of the stress, whatever the order of the lattice vectors.
+- `stress --json` of the Rust command line has `stress_ev_per_bohr2` for a layer and `stress_ev_per_bohr` for a chain. They keep
+  `stress_ev_per_bohr3` beside it, the name that 0.2.4 used for all three.
+- Also errors: a smearing narrower than 1e-6 eV, coordinates that are infinite, a negative number of iterations,
+  atoms on top of each other in `finite_field`, and a multiplicity that the electron count excludes in `phonons`.
+- A line on the screen says that only the first structure of an XYZ file is read, and names the unit of a gradient, of forces
+  and of a Hessian. `native` warns of a divide-and-conquer buffer below 9 Bohr.
+- `iterations` of an optimization is the number of steps taken. It was one more, except in a run that ended at `max_iter`.
+
+### Added to density-functional perturbation theory
+
+Metals (with smearing) at the zone centre; the smooth dispersion at any wavevector; infrared intensities of
+crystals; a list of k points that forms a uniform mesh; an answer (no splitting) for the LO–TO term of layers and
+chains; open shells and metals converge. What stays refused, and why, is in [scope.md](docs/scope.md).
+
+### Changed in the Rust API
+
+- `gradient::analytic_gradient`, whose expression is that of a closed-shell molecule, refuses an open shell and a crystal. It
+  returned a value that was not exactly the derivative of the energy. `closed_form_gradient` takes all of them.
+- `SparseDensity::{with_pattern, pair_slot, block_mut, accumulate}` and `gradient::electronic_gradient_sparse`
+  take a lattice translation, and `GradientDensity::Sparse` carries the spin: periodic and open-shell divide and
+  conquer need both.
+- `data_tables::MASS` has 103 entries (87 before), and `LINEARITY_TOLERANCE` is a distance of 0.005 Å.
+- `DandcResult`, `DandcDerivatives`, `DfptFieldResult`, `NonAnalytic` and `hamiltonian::BvkExchange` have new fields.
+
 ## [0.2.4]
 
 The version flows to the Python wheel through maturin, so `pyproject.toml` needs no change.

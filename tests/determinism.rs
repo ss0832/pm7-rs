@@ -76,7 +76,7 @@ fn diamond() -> Molecule {
 
 fn tight() -> Pm7Options {
     Pm7Options {
-        e_tol: 1.0e-12,
+        e_tol: 3.7e-14,
         p_tol: 1.0e-9,
         max_scf: 500,
         ..Default::default()
@@ -173,7 +173,7 @@ fn a_periodic_k_point_energy_is_thread_count_independent() {
 /// Divide and conquer: the subsystem solves are parallel, and 0.2.1 hoisted the far field and
 /// rewrote the Fermi search, both of which touch the summation structure.
 #[test]
-fn the_divide_and_conquer_energy_is_thread_count_independent() {
+fn divide_and_conquer_is_thread_count_independent() {
     let params = Pm7Parameters::standard().unwrap();
     let molecule = water_wire(10);
     let options = tight();
@@ -185,15 +185,52 @@ fn the_divide_and_conquer_energy_is_thread_count_independent() {
 
     let mut energies = Vec::new();
     let mut fermis = Vec::new();
+    let mut gradients = Vec::new();
     for threads in THREADS {
-        let out = with_threads(threads, || {
-            run_dandc(&molecule, &params, &options, &dandc).unwrap()
+        let (out, derivatives) = with_threads(threads, || {
+            let out = run_dandc(&molecule, &params, &options, &dandc).unwrap();
+            let derivatives =
+                pm7_rs::dandc::dandc_derivatives(&molecule, &params, &options, &out).unwrap();
+            (out, derivatives)
         });
         energies.push(out.electronic_ev);
         fermis.push(out.fermi_ev);
+        gradients.push(derivatives.gradient);
+    }
+    for atom in 0..molecule.atoms.len() {
+        for axis in 0..3 {
+            let column: Vec<f64> = gradients.iter().map(|g| g[atom].get(axis)).collect();
+            assert_same_bits("divide-and-conquer gradient", &column);
+        }
     }
     assert_same_bits("divide-and-conquer electronic energy", &energies);
     assert_same_bits("divide-and-conquer Fermi level", &fermis);
+}
+
+/// The same with subsystems of some two hundred orbitals, large enough for a diagonalization that would
+/// share itself among threads.
+#[test]
+fn large_subsystems_are_thread_count_independent() {
+    let params = Pm7Parameters::standard().unwrap();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/bench102.xyz");
+    let molecule = Molecule::from_xyz_file(path, 0.0).unwrap();
+    let dandc = DandcOptions {
+        buffer: 5.0 * ANGSTROM_TO_BOHR,
+        // Reached at the second iteration, whose every bit already depends on the first one's orbitals.
+        p_tol: 1.0e6,
+        ..Default::default()
+    };
+    let energies: Vec<f64> = THREADS
+        .iter()
+        .map(|&threads| {
+            with_threads(threads, || {
+                run_dandc(&molecule, &params, &Pm7Options::default(), &dandc)
+                    .unwrap()
+                    .electronic_ev
+            })
+        })
+        .collect();
+    assert_same_bits("electronic energy of large subsystems", &energies);
 }
 
 /// A polar 1-D chain: the cheapest periodic system whose Born charges are not zero by symmetry.

@@ -27,7 +27,7 @@
 //! # Sign and units
 //!
 //! `σ = (1/Ω) ∂E/∂ε` — positive under tension, the convention ASE and MOPAC's `voigt` both use.
-//! Units are eV/Bohr³ in 3-D (eV/Bohr² in 2-D, eV/Bohr in 1-D, since `Ω` is then an area or a
+//! Units are Hartree/Bohr³ in 3-D (Hartree/Bohr² in 2-D, Hartree/Bohr in 1-D, since `Ω` is then an area or a
 //! length).
 
 use crate::basis::Basis;
@@ -41,7 +41,8 @@ use crate::system::Molecule;
 /// from instead of only that it exists.
 #[derive(Clone, Copy, Debug)]
 pub struct StressResult {
-    /// Total stress `σ = (1/Ω) ∂E/∂ε`.
+    /// Total stress `σ = (1/Ω) ∂E/∂ε`, in Hartree/Bohr³ for a crystal, Hartree/Bohr² for a slab and
+    /// Hartree/Bohr for a chain. So are the four parts of it below.
     pub stress: Mat3,
     /// Short-range electronic contribution (resonance, electron–core, two-electron).
     pub electronic: Mat3,
@@ -56,7 +57,7 @@ pub struct StressResult {
 }
 
 impl StressResult {
-    /// Hydrostatic pressure `P = −Tr σ / 3`, in eV/Bohr³. Only meaningful in 3-D.
+    /// Hydrostatic pressure `P = −Tr σ / 3`, in Hartree/Bohr³. Only meaningful in 3-D.
     pub fn pressure(&self) -> f64 {
         -self.stress.trace() / 3.0
     }
@@ -64,7 +65,7 @@ impl StressResult {
     /// Pressure in GPa. `None` unless the cell is 3-D, where alone a volume exists.
     pub fn pressure_gpa(&self, molecule: &Molecule) -> Option<f64> {
         molecule.cell?.volume()?;
-        Some(self.pressure() * EV_PER_BOHR3_TO_GPA)
+        Some(self.pressure() * HARTREE_PER_BOHR3_TO_GPA)
     }
 
     /// Voigt form `[xx, yy, zz, yz, xz, xy]`, the order ASE and MOPAC both use.
@@ -78,6 +79,9 @@ pub const EV_PER_BOHR3_TO_GPA: f64 = {
     let bohr_m = crate::constants::PM7_A0 * 1.0e-10;
     1.602_176_634e-19 / (bohr_m * bohr_m * bohr_m) / 1.0e9
 };
+
+/// Hartree/Bohr³, the atomic unit of stress and pressure, → GPa.
+pub const HARTREE_PER_BOHR3_TO_GPA: f64 = crate::constants::HARTREE_TO_EV * EV_PER_BOHR3_TO_GPA;
 
 /// Analytic stress at a converged SCF solution.
 ///
@@ -189,21 +193,33 @@ pub fn analytic_stress(
 
     let (_, correction) = crate::gradient::correction_gradient_and_virial(molecule, options);
 
-    let measure = cell.measure();
-    let total = electronic
-        .plus(&core)
-        .plus(&ewald)
-        .plus(&correction)
-        .symmetrized()
-        .scaled(1.0 / measure);
     Ok(StressResult {
-        stress: total,
-        electronic: electronic.symmetrized().scaled(1.0 / measure),
-        core: core.symmetrized().scaled(1.0 / measure),
-        ewald: ewald.symmetrized().scaled(1.0 / measure),
-        correction: correction.symmetrized().scaled(1.0 / measure),
-        measure,
+        stress: from_virial(
+            &cell,
+            &electronic.plus(&core).plus(&ewald).plus(&correction),
+        ),
+        electronic: from_virial(&cell, &electronic),
+        core: from_virial(&cell, &core),
+        ewald: from_virial(&cell, &ewald),
+        correction: from_virial(&cell, &correction),
+        measure: cell.measure(),
     })
+}
+
+/// The stress a virial `Σ (∂E/∂d) ⊗ d` stands for: symmetrized, per unit of the cell's measure, and
+/// restricted to the periodic subspace.
+///
+/// A slab has no lattice vector along its normal, so there is no strain in that direction and no
+/// stress conjugate to one. The pair sums still accumulate `∂E/∂z · z` for every pair at different
+/// heights; that is a fact about the atoms' positions, not a pressure, and it is dropped here for
+/// every contribution alike.
+///
+/// The virial is in eV, the stress in Hartree per Bohr^dim.
+pub(crate) fn from_virial(cell: &crate::cell::Cell, virial: &Mat3) -> Mat3 {
+    let p = crate::pbc::ewald::periodic_projector(cell);
+    p.mul_mat(&virial.symmetrized())
+        .mul_mat(&p)
+        .scaled(crate::constants::EV_TO_HARTREE / cell.measure())
 }
 
 /// The α and β density matrices, reconstructed from the total and spin densities. For a closed

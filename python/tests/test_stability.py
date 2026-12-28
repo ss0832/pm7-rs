@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 import pm7_rs
-from pm7_rs import native
+import angstrom as native
 
 H2_Z = [1, 1]
 CH3_Z = [6, 1, 1, 1]
@@ -59,7 +59,7 @@ def test_the_standalone_call_reports_both_channels():
 
 def test_the_top_level_alias_exists():
     """A function reachable only as `pm7_rs.native.x` reads as a private one."""
-    assert pm7_rs.scf_stability is native.scf_stability
+    assert pm7_rs.scf_stability is pm7_rs.native.scf_stability
 
 
 def test_following_the_instability_dissociates_h2_and_says_it_switched(capfd):

@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover
     sys.exit("this script needs ASE: python -m pip install ase")
 
 import pm7_rs.native as native
+from pm7_rs.constants import ANGSTROM_TO_BOHR
 
 # `(label, builder, k mesh, expected)`, where `expected` is one of:
 #
@@ -49,13 +50,8 @@ STRUCTURES = [
         [3],
     ),
     (
-        # **4x4x4, not 3x3x3, and the mesh is the physics here.** PM7 gives ZnS a gap that depends
-        # strongly on the sampling: 0.000 eV at 3x3x3 and 2.575 eV at 4x4x4. On the coarse mesh the
-        # cell is spuriously *metallic*, and a zone-centre response of a partially occupied cell is
-        # incomplete -- the q = 0 Fermi-level shift is not implemented -- so `dfpt` refuses it. It
-        # used to answer, with a smeared fill covering a third of a state, and the degeneracies
-        # came out right, which is exactly the kind of plausible-looking incomplete number this
-        # script exists to stop trusting.
+        # 4x4x4, not 3x3x3: without smearing PM7's ZnS opens a gap by breaking the cubic symmetry,
+        # and by less the finer the mesh is.
         "zinc blende ZnS (F-43m)",
         lambda: bulk("ZnS", "zincblende", a=5.41),
         4,
@@ -77,19 +73,9 @@ STRUCTURES = [
             primitive_cell=True,
         ),
         4,
-        # **PM7 has no usable gap for fluorite, and that is the finding.** Real CaF2 is an
-        # insulator with a ~12 eV gap; PM7 gives it 0.012 eV at a 3x3x3 mesh, 0.092 at 4x4x4,
-        # 0.054 at 5x5x5 and 0.032 at 6x6x6, and every smeared fill at 0.02, 0.05 or 0.10 eV comes
-        # out genuinely partially occupied -- a hundredth to a third of a state on either side of
-        # E_F. So the zone-centre response is refused: a q = 0 perturbation of a partially occupied
-        # cell moves the Fermi level, and that term is not implemented.
-        #
-        # This entry used to require [3, 3] and get it, from a 3x3x3 run smeared at 0.10 eV whose
-        # occupations were a third of a state from integral. The degeneracies were right and the
-        # calculation was incomplete, which is the most convincing way for a number to be wrong.
-        # Nothing is required of this cell now, and the reason is printed with it.
-        "PM7 leaves fluorite gapless (<= 0.09 eV at every mesh tried), so its zone-centre "
-        "response is not well defined and no degeneracy can be required of it",
+        # PM7 has no usable gap for fluorite. Real CaF2 is an insulator with a ~12 eV gap; PM7 gives
+        # it less than 0.1 eV on every mesh tried, so this run is smeared and partially occupied.
+        [3, 3],
     ),
     (
         "perovskite SrTiO3 (Pm-3m)",
@@ -188,8 +174,8 @@ def main() -> int:
     for label, build, mesh, expected in STRUCTURES:
         atoms = build()
         numbers = atoms.get_atomic_numbers().tolist()
-        positions = atoms.get_positions().tolist()
-        cell = atoms.get_cell()[:].tolist()
+        positions = atoms.get_positions() * ANGSTROM_TO_BOHR
+        cell = atoms.get_cell()[:] * ANGSTROM_TO_BOHR
         n = len(numbers)
 
         print(f"=== {label} — {atoms.get_chemical_formula()}, "
@@ -208,21 +194,15 @@ def main() -> int:
         # that. So: run unsmeared first, and only if that fails or produces the wrong degeneracies
         # retry with a Fermi width, reporting which was used.
         #
-        # A width is not a free pass, and from 0.2.3 it is not treated as one. If the smeared fill
-        # is *genuinely* partial the zone-centre response is refused, because a q = 0 perturbation
-        # of a partially occupied cell moves the Fermi level and that term is not implemented. So a
-        # rung can fail for two quite different reasons — the SCF would not converge, or it did and
-        # the answer would have been incomplete — and both land in `note`.
+        # What a rung failed on lands in `note`.
         out, used = None, "unsmeared"
         note = None
         for attempt, extra in (
             ("unsmeared", {}),
-            ("Fermi 0.10 eV", {"smearing": ("fermi", 0.10)}),
+            ("Fermi 0.10 eV", {"smearing": {"kind": "fermi", "width_ev": 0.10}}),
             # A narrower rung, because the wide one can leave a *gapped* cell's occupations
-            # fractional enough that the zone-centre response is refused. That refusal is right --
-            # the q = 0 Fermi-level shift is missing for a partially occupied cell -- and the
-            # remedy is a width the gap can dominate, not a coarser check.
-            ("Fermi 0.02 eV", {"smearing": ("fermi", 0.02)}),
+            # fractional.
+            ("Fermi 0.02 eV", {"smearing": {"kind": "fermi", "width_ev": 0.02}}),
         ):
             try:
                 candidate = native.dfpt(
@@ -262,10 +242,10 @@ def main() -> int:
               f"response converged in {out['iterations']} (residual {out['residual']:.1e})")
         if used != "unsmeared":
             print(f"    (the unsmeared run did not serve: {(note or 'wrong degeneracies')[:110]})")
-        print(f"    acoustic: {[round(f, 4) for f in acoustic]}   (worst |f| = {worst_acoustic:.2e})")
+        print(f"    acoustic: {[round(float(f), 4) for f in acoustic]}   (worst |f| = {worst_acoustic:.2e})")
         print(f"    optical degeneracies: {sizes}")
         print(f"    optical (one per set): "
-              f"{[round(g[0], 1) for g in groups]}")
+              f"{[round(float(g[0]), 1) for g in groups]}")
 
         if worst_acoustic > 1.0e-2:
             problems.append(
